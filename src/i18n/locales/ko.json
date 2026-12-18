@@ -1271,6 +1271,22 @@
       "listModelsFailed": "Antigravity 모델 목록을 가져오지 못했습니다. 터미널에서 agy models를 실행하여 자세한 내용을 확인하세요. 로그인하려면 agy acp --login을 실행하세요.",
       "updateReminder": "Claudian은 agy의 최신 릴리스만 지원하며 agy는 빠르게 변경됩니다. 항상 최신 상태로 유지하세요:"
     },
+    "acp": {
+      "installation": {
+        "desc": "기본적으로 kiro-cli를 자동 감지합니다. 다른 에이전트를 사용하려면 ACP 호환 CLI(예: kiro-cli, goose, gemini)의 경로를 입력하세요."
+      },
+      "cliArgs": {
+        "name": "CLI 인수",
+        "desc": "ACP CLI 명령에 전달할 인수입니다(예: kiro-cli의 경우 acp 또는 --experimental-acp). 바이너리가 ACP를 직접 시작하면 비워 두세요.",
+        "saveFailed": "ACP CLI 인수를 저장하지 못했습니다.",
+        "refreshFailed": "ACP CLI 인수를 저장했지만 런타임을 새로 고치지 못했습니다."
+      },
+      "environment": {
+        "name": "ACP 환경 변수",
+        "desc": "ACP CLI에만 전달되는 환경 변수(예: KIRO_API_KEY)."
+      },
+      "discoverModelsFailed": "ACP 모델을 검색하지 못했습니다. CLI 경로, 인수 및 인증을 확인하세요."
+    },
     "deepseek": {
       "installation": {
         "desc": "자동 감지에서는 dsh를 우선 찾고, 없으면 macOS 또는 Windows의 Desktop을 찾습니다. 둘 다 설치된 상태에서 Desktop을 사용하려면 .app 경로 또는 Windows 설치 폴더를 입력하세요. 먼저 Desktop을 한 번 열어 초기 설정을 완료하세요.",

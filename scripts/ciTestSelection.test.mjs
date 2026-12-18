@@ -100,6 +100,7 @@ test('real dependency discovery retains native launch checks for shared process 
     'tests/integration/features/chat/tabs/forking/ForkSource.opencode-v2.test.ts',
     'tests/integration/features/chat/tabs/forking/ForkSource.opencode.test.ts',
     'tests/integration/helpers/WSLProcessFixture.test.ts',
+    'tests/integration/providers/acp-cli/execution/ACPExecutionSession.test.ts',
     'tests/integration/providers/claude/execution/ClaudeExecutionBackend.test.ts',
     'tests/integration/providers/claude/runtime/ClaudeCLIInstallation.test.ts',
     'tests/integration/providers/claude/runtime/ClaudeSDKSpawn.test.ts',

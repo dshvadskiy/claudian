@@ -28,6 +28,26 @@ export interface ACPInitializeRequest {
   protocolVersion: ACPProtocolVersion;
 }
 
+/** Optional prompt capabilities reported by an ACP agent during initialization. */
+export interface ACPPromptCapabilities {
+  audio?: boolean;
+  embeddedContext?: boolean;
+  image?: boolean;
+}
+
+/** Optional MCP transport capabilities reported by an ACP agent during initialization. */
+export interface ACPMCPCapabilities {
+  http?: boolean;
+  sse?: boolean;
+}
+
+/** Authentication method advertised by an ACP agent during initialization. */
+export interface ACPAuthMethod {
+  description?: string | null;
+  id: string;
+  name: string;
+}
+
 /** Each listed capability object marks support; omitted entries are unsupported. */
 export interface ACPSessionCapabilities {
   close?: Record<string, unknown> | null;
@@ -39,12 +59,16 @@ export interface ACPSessionCapabilities {
 export interface ACPAgentCapabilities {
   _meta?: ACPMetadata | null;
   loadSession?: boolean;
+  mcpCapabilities?: ACPMCPCapabilities | null;
+  promptCapabilities?: ACPPromptCapabilities | null;
   sessionCapabilities?: ACPSessionCapabilities | null;
 }
 
 export interface ACPInitializeResponse {
   _meta?: ACPMetadata | null;
   agentCapabilities?: ACPAgentCapabilities;
+  agentInfo?: ACPImplementation | null;
+  authMethods?: ACPAuthMethod[] | null;
   protocolVersion: ACPProtocolVersion;
 }
 

@@ -1271,6 +1271,22 @@
       "listModelsFailed": "Impossible de lister les modèles Antigravity. Exécutez agy models dans un terminal pour obtenir les détails. Pour vous connecter, exécutez agy acp --login.",
       "updateReminder": "Claudian ne prend en charge que la dernière version d’agy, qui évolue rapidement. Tenez-le à jour :"
     },
+    "acp": {
+      "installation": {
+        "desc": "Détecte automatiquement kiro-cli par défaut. Saisissez le chemin d’une CLI compatible ACP (comme kiro-cli, goose ou gemini) pour utiliser un autre agent."
+      },
+      "cliArgs": {
+        "name": "Arguments CLI",
+        "desc": "Arguments transmis à la commande CLI ACP (par exemple, acp pour kiro-cli ou --experimental-acp). Laissez vide si le binaire démarre ACP directement.",
+        "saveFailed": "Échec de l’enregistrement des arguments CLI ACP.",
+        "refreshFailed": "Arguments CLI ACP enregistrés, mais échec de l’actualisation de l’environnement."
+      },
+      "environment": {
+        "name": "Variables d’environnement ACP",
+        "desc": "Variables d’environnement transmises uniquement à la CLI ACP, telles que KIRO_API_KEY."
+      },
+      "discoverModelsFailed": "Impossible de découvrir les modèles ACP. Vérifiez le chemin de la CLI, les arguments et l’authentification."
+    },
     "deepseek": {
       "installation": {
         "desc": "La détection automatique privilégie dsh, puis cherche Desktop sur macOS ou Windows. Si les deux sont installés, saisissez le chemin .app de Desktop ou son dossier d’installation Windows pour le choisir. Ouvrez d’abord Desktop pour terminer sa configuration.",

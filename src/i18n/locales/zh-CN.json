@@ -1271,6 +1271,22 @@
       "listModelsFailed": "无法获取 Antigravity 模型列表。在终端运行 agy models 查看详情。如需登录，请运行 agy acp --login。",
       "updateReminder": "Claudian 仅支持最新版 agy，且 agy 迭代较快，请及时保持更新："
     },
+    "acp": {
+      "installation": {
+        "desc": "默认自动检测 kiro-cli。输入任意兼容 ACP 的 CLI 路径（如 kiro-cli、goose 或 gemini）即可使用其他代理。"
+      },
+      "cliArgs": {
+        "name": "CLI 参数",
+        "desc": "传递给 ACP CLI 命令的参数（例如 kiro-cli 使用 acp，或 --experimental-acp）。如果可执行文件直接启动 ACP，请清空此栏。",
+        "saveFailed": "保存 ACP CLI 参数失败。",
+        "refreshFailed": "已保存 ACP CLI 参数，但刷新运行时失败。"
+      },
+      "environment": {
+        "name": "ACP 环境变量",
+        "desc": "仅传递给 ACP CLI 的环境变量，例如 KIRO_API_KEY。"
+      },
+      "discoverModelsFailed": "无法发现 ACP 模型。请检查 CLI 路径、参数和身份验证。"
+    },
     "deepseek": {
       "installation": {
         "desc": "自动检测优先使用 dsh，其次查找 macOS 或 Windows 上的 Desktop。若两者均已安装，输入 Desktop 的 .app 路径或 Windows 安装目录即可指定使用。请先打开一次 Desktop 以完成初始设置。",

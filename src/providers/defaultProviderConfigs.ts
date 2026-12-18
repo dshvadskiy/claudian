@@ -1,4 +1,5 @@
 import type { ProviderConfigMap } from '../core/types/settings';
+import { DEFAULT_ACP_PROVIDER_SETTINGS } from './acp-cli/config';
 import { DEFAULT_ANTIGRAVITY_PROVIDER_SETTINGS } from './antigravity/config';
 import { DEFAULT_CLAUDE_PROVIDER_SETTINGS } from './claude/config';
 import { DEFAULT_CODEX_PROVIDER_CONFIG } from './codex/config';
@@ -9,6 +10,7 @@ import { DEFAULT_PI_PROVIDER_SETTINGS } from './pi/config';
 
 export function getBuiltInProviderDefaultConfigs(): ProviderConfigMap {
   return {
+    acp: { ...DEFAULT_ACP_PROVIDER_SETTINGS },
     antigravity: { ...DEFAULT_ANTIGRAVITY_PROVIDER_SETTINGS },
     claude: { ...DEFAULT_CLAUDE_PROVIDER_SETTINGS },
     codex: { ...DEFAULT_CODEX_PROVIDER_CONFIG },

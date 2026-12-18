@@ -198,6 +198,11 @@ test('providers are independent from root application adapters and features', ()
  * Listed explicitly so a new provider module is runtime until it is reviewed into this set.
  */
 const PROVIDER_DOCUMENT_WRAPPERS = new Set([
+  'src/providers/acp-cli/ACPModelPolicy.ts',
+  'src/providers/acp-cli/app/ACPCommandLoader.ts',
+  'src/providers/acp-cli/env/ACPSettingsReconciler.ts',
+  'src/providers/acp-cli/runtime/ACPCLIResolver.ts',
+  'src/providers/acp-cli/settings.ts',
   'src/providers/antigravity/AntigravityModelPolicy.ts',
   'src/providers/antigravity/app/AntigravityCommandLoader.ts',
   'src/providers/antigravity/env/AntigravitySettingsReconciler.ts',

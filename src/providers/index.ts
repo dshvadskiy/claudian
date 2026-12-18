@@ -1,4 +1,5 @@
 import { registerProviderModules } from '../core/providers/registerProviderModules';
+import { acpProviderRegistration } from './acp-cli/registration';
 import { antigravityProviderRegistration } from './antigravity/registration';
 import { claudeProviderRegistration } from './claude/registration';
 import { codexProviderRegistration } from './codex/registration';
@@ -8,6 +9,7 @@ import { opencodeProviderRegistration } from './opencode/registration';
 import { piProviderRegistration } from './pi/registration';
 
 export const BUILT_IN_PROVIDER_MODULES = [
+  acpProviderRegistration,
   antigravityProviderRegistration,
   claudeProviderRegistration,
   codexProviderRegistration,

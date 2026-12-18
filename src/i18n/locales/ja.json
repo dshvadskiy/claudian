@@ -1271,6 +1271,22 @@
       "listModelsFailed": "Antigravity のモデル一覧を取得できませんでした。詳細を確認するにはターミナルで agy models を、ログインするには agy acp --login を実行してください。",
       "updateReminder": "Claudian は agy の最新リリースのみをサポートしており、agy は頻繁に変更されます。常に最新の状態に保ってください："
     },
+    "acp": {
+      "installation": {
+        "desc": "デフォルトでは kiro-cli を自動検出します。別のエージェントを使う場合は、ACP 対応 CLI（kiro-cli、goose、gemini など）のパスを入力してください。"
+      },
+      "cliArgs": {
+        "name": "CLI 引数",
+        "desc": "ACP CLI コマンドに渡す引数（例: kiro-cli なら acp、または --experimental-acp）。バイナリが直接 ACP を起動する場合は空にしてください。",
+        "saveFailed": "ACP CLI 引数の保存に失敗しました。",
+        "refreshFailed": "ACP CLI 引数を保存しましたが、ランタイムの更新に失敗しました。"
+      },
+      "environment": {
+        "name": "ACP 環境変数",
+        "desc": "ACP CLI にのみ渡される環境変数（KIRO_API_KEY など）。"
+      },
+      "discoverModelsFailed": "ACP モデルを検出できませんでした。CLI パス、引数、認証を確認してください。"
+    },
     "deepseek": {
       "installation": {
         "desc": "自動検出は dsh を優先し、次に macOS または Windows の Desktop を探します。両方がインストールされている場合、Desktop の .app パスまたは Windows のインストールフォルダーを入力すると選択できます。最初に Desktop を開いて初期設定を完了してください。",
