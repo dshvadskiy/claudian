@@ -1,17 +1,53 @@
 /* Inline Edit (CM6 decorations) */
 
-/* Selection highlight (shared by inline edit and chat) */
-.cm-line .claudian-selection-highlight,
-.claudian-selection-highlight.claudian-selection-highlight {
-  background: var(--text-selection);
-  border-radius: 2px;
-  padding: 3px 0;
-  margin: -3px 0;
+/*
+ * Stand-in for a selection whose text lost focus (shared by inline edit and chat). The ::highlight rule
+ * stays gated: an ungated one makes Chromium resolve a highlight style for every element it restyles.
+ */
+.claudian-selection-host::highlight(claudian-selection),
+.claudian-selection-host ::highlight(claudian-selection) {
+  background-color: var(--text-selection);
 }
 
-/* Preview mode selection highlight via CSS Custom Highlight API, gated by SelectionController */
-body.claudian-selection-highlight-active ::highlight(claudian-selection) {
-  background: var(--text-selection);
+/* Obsidian's own exceptions to its native selection color. */
+.claudian-selection-host .textLayer ::highlight(claudian-selection) {
+  background-color: var(--color-accent);
+}
+
+.claudian-selection-host .textLayer br::highlight(claudian-selection),
+.claudian-selection-host .list-bullet::highlight(claudian-selection),
+.claudian-selection-host .image-embed.is-selected ::highlight(claudian-selection) {
+  background-color: transparent;
+}
+
+.claudian-selection-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.claudian-selection-gap {
+  position: absolute;
+}
+
+.claudian-selection-space {
+  position: absolute;
+  white-space: pre;
+  tab-size: 1;
+}
+
+.claudian-selection-native-hidden.claudian-selection-native-hidden.claudian-selection-native-hidden::selection,
+.claudian-selection-native-hidden.claudian-selection-native-hidden.claudian-selection-native-hidden ::selection {
+  background-color: transparent;
+}
+
+/* The inline edit composer sits inside the editor and keeps its own selection. */
+.claudian-selection-native-hidden.claudian-selection-native-hidden.claudian-selection-native-hidden .claudian-inline-input-container ::selection {
+  background-color: var(--text-selection);
 }
 
 /* CM6 widget container - ensure transparent background */
@@ -235,7 +271,7 @@ body.claudian-selection-highlight-active ::highlight(claudian-selection) {
 }
 
 .claudian-diff-ins:not(.claudian-diff-block) {
-  background: rgb(80 200 80 / 20%);
+  background: rgba(var(--claudian-success-rgb, 80, 200, 80), 20%);
 }
 
 .claudian-diff-block.claudian-diff-del {
@@ -246,8 +282,8 @@ body.claudian-selection-highlight-active ::highlight(claudian-selection) {
 }
 
 .claudian-diff-block.claudian-diff-ins {
-  background: rgb(80 200 120 / 12%);
-  box-shadow: inset 3px 0 rgb(70 190 110 / 90%);
+  background: rgba(var(--claudian-success-rgb, 80, 200, 120), 12%);
+  box-shadow: inset 3px 0 rgba(var(--claudian-success-rgb, 70, 190, 110), 90%);
 }
 
 /* Review bar: line counts, then Reject and Accept with their keys. */
@@ -279,7 +315,7 @@ body.claudian-selection-highlight-active ::highlight(claudian-selection) {
 }
 
 .claudian-inline-diff-stat-ins {
-  color: var(--color-green);
+  color: var(--claudian-success, var(--color-green));
 }
 
 .claudian-inline-preview-actions button.claudian-inline-preview-action,

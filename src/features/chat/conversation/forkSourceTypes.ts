@@ -1,5 +1,5 @@
 import type { ProviderId } from '@/core/providers/types';
-import type { ChatMessage } from '@/core/types';
+import type { ChatMessage, ConversationSelections } from '@/core/types';
 
 export interface ForkContext {
   messages: ChatMessage[];
@@ -8,6 +8,7 @@ export interface ForkContext {
   sourceSessionId: string;
   sourceProviderState?: Record<string, unknown>;
   sourceSelectedModel?: string;
+  sourceSelections?: ConversationSelections;
   resumeAt: string;
   sourceTitle?: string;
   /** 1-based index used for fork title suffix (counts only canonical user messages). */
@@ -15,6 +16,7 @@ export interface ForkContext {
   linkedContentPath?: string;
   /** The source's raw project id; a fork or side chat resolves it through the live project reader. */
   projectId?: string;
+  profileId?: string;
 }
 
 export type ForkSourceUnavailableReason =

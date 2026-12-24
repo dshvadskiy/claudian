@@ -5,6 +5,7 @@ import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import { ProviderSettingsCoordinator } from '@/core/providers/ProviderSettingsCoordinator';
 import { ProviderWorkspaceRegistry } from '@/core/providers/ProviderWorkspaceRegistry';
 import type { ProviderId, ProviderSettingsTabRenderHandle } from '@/core/providers/types';
+import type { Profiles } from '@/core/types/Profile';
 import type {
   AutoScrollMode,
   ChatViewPlacement,
@@ -16,6 +17,7 @@ import { SettingsPostCommitError } from '@/core/types/settings';
 import { type SkillsSettingsHost, SkillsSettingsTab } from '@/features/agent-skills/SkillsSettingsTab';
 import type { FeatureHost } from '@/features/FeatureHost';
 import { buildNavMappingText, parseNavMappings } from '@/features/settings/keyboardNavigation';
+import { createProfilesSettings, type ProfilesSettings } from '@/features/settings/ProfilesSettings';
 import { getAvailableLocales, getLocaleDisplayName, setLocale, t } from '@/i18n/i18n';
 import type { Locale } from '@/i18n/types';
 import { createProviderIconSvg } from '@/shared/icons';
@@ -25,16 +27,17 @@ import { DebouncedSettingsWriter } from '@/shared/settings/DebouncedSettingsWrit
 import { renderEnvironmentSettingsSection } from '@/shared/settings/EnvironmentSettingsSection';
 import { frameSettingsGroups } from '@/shared/settings/SettingsGroups';
 
-type SettingsTabId = 'general' | 'providers' | 'skills';
+type SettingsTabId = 'general' | 'providers' | 'profiles' | 'skills';
 
 
 /** The shared host plus the capabilities of panels this tab renders. */
-export type SettingsFeatureHost = FeatureHost & SkillsSettingsHost;
+export type SettingsFeatureHost = FeatureHost & SkillsSettingsHost & { readonly profiles: Profiles };
 
 interface SettingsPanel {
   readonly providers: Map<ProviderId, { phase: 'loading' } | { phase: 'rendered'; handle?: ProviderSettingsTabRenderHandle }>;
   readonly syncProviderEnablement: (providerId: ProviderId) => void;
-  refreshTitleModelOptions?: () => void;
+  titleModel?: { refreshOptions(): void; refit(): void };
+  profiles?: ProfilesSettings;
   skills?: SkillsSettingsTab;
   stopEnvironment?: () => void;
 }
@@ -69,6 +72,14 @@ export class ClaudianSettingTab extends PluginSettingTab {
     });
   }
 
+  openProfiles(pluginId: string): void {
+    this.activeTab = 'profiles';
+    // Obsidian exposes settings navigation on the desktop app outside its public typings.
+    const { setting } = this.app as App & { setting: { open(): void; openTabById(id: string): void } };
+    setting.open();
+    setting.openTabById(pluginId);
+  }
+
   getSettingDefinitions(): SettingDefinitionItem[] {
     return [{
       name: 'Claudian',
@@ -90,7 +101,7 @@ export class ClaudianSettingTab extends PluginSettingTab {
     setLocale(this.host.settings.locale as Locale);
 
     const providerTabs = ProviderRegistry.getRegisteredProviderIds();
-    const tabIds: SettingsTabId[] = ['general', 'providers', 'skills'];
+    const tabIds: SettingsTabId[] = ['general', 'providers', 'profiles', 'skills'];
     const preferredProvider = providerTabs.includes(this.host.settings.settingsProvider)
       ? this.host.settings.settingsProvider
       : providerTabs[0] ?? null;
@@ -173,6 +184,7 @@ export class ClaudianSettingTab extends PluginSettingTab {
       const button = tabBar.createEl('button', {
         cls: `claudian-settings-tab${id === this.activeTab ? ' claudian-settings-tab--active' : ''}`,
         text: label,
+        attr: { type: 'button' },
       });
       button.addEventListener('click', () => {
         void this.textEdits.flush();
@@ -182,9 +194,11 @@ export class ClaudianSettingTab extends PluginSettingTab {
           tabButtons.get(tabId)?.toggleClass('claudian-settings-tab--active', tabId === id);
           tabContents.get(tabId)?.toggleClass('claudian-settings-tab-content--active', tabId === id);
         }
+        if (id === 'general') panel.titleModel?.refit();
         if (id === 'providers' && this.activeProviderTab) {
           void renderProviderTab(this.activeProviderTab);
         }
+        if (id === 'profiles') panel.profiles?.render();
         if (id === 'skills') renderSkillsTab();
       });
       tabButtons.set(id, button);
@@ -200,6 +214,9 @@ export class ClaudianSettingTab extends PluginSettingTab {
     panel.stopEnvironment = this.renderGeneralTab(tabContents.get('general')!);
     frameSettingsGroups(tabContents.get('general')!);
 
+    // Rendered on each activation, since profiles can also be added from the chat toolbar.
+    panel.profiles = createProfilesSettings(tabContents.get('profiles')!, this.host);
+
     // Rendered on first activation so opening settings never touches skill folders.
     const renderSkillsTab = (): void => {
       if (panel !== this.panel || panel.skills) return;
@@ -211,6 +228,7 @@ export class ClaudianSettingTab extends PluginSettingTab {
         this.textEdits,
       );
     };
+    if (this.activeTab === 'profiles') panel.profiles.render();
     if (this.activeTab === 'skills') renderSkillsTab();
 
     for (const providerId of providerTabs) {
@@ -314,6 +332,15 @@ export class ClaudianSettingTab extends PluginSettingTab {
         slider.setLimits(80, 120, 5).setDynamicTooltip();
         bindCommittedControl(slider, () => this.host.settings.chatFontScale, async value => {
           await this.host.mutateSettings(settings => { settings.chatFontScale = value; });
+        });
+      });
+
+    new AccessibleSetting(container)
+      .setName(t('settings.colorBlindFriendlyColors.name'))
+      .setDesc(t('settings.colorBlindFriendlyColors.desc'))
+      .addToggle((toggle) => {
+        bindCommittedControl(toggle, () => this.host.settings.colorBlindFriendlyColors, async value => {
+          await this.host.mutateSettings(settings => { settings.colorBlindFriendlyColors = value; });
         });
       });
 
@@ -494,7 +521,13 @@ export class ClaudianSettingTab extends PluginSettingTab {
             dropdown.setValue(this.host.settings.titleGenerationModel || '');
           };
 
-          if (this.panel) this.panel.refreshTitleModelOptions = refreshOptions;
+          if (this.panel) {
+            this.panel.titleModel = {
+              refreshOptions,
+              // Obsidian measures a hidden dropdown at zero width. Reapply its current value once visible.
+              refit: () => { dropdown.setValue(dropdown.getValue()); },
+            };
+          }
           refreshOptions();
           bindCommittedControl(dropdown, () => this.host.settings.titleGenerationModel || '', async value => {
             await this.host.mutateSettings(settings => {
@@ -705,6 +738,7 @@ export class ClaudianSettingTab extends PluginSettingTab {
       if (provider.phase === 'rendered') provider.handle?.dispose();
     }
     panel.stopEnvironment?.();
+    panel.profiles?.dispose();
     panel.skills?.dispose();
   }
 
@@ -713,13 +747,13 @@ export class ClaudianSettingTab extends PluginSettingTab {
     for (const provider of this.panel.providers.values()) {
       if (provider.phase === 'rendered') provider.handle?.refresh();
     }
-    this.panel.refreshTitleModelOptions?.();
+    this.panel.titleModel?.refreshOptions();
   }
 
   private notifyProviderModelOptionsChanged(providerId: ProviderId): void {
     this.host.notifyProviderChatOptionsChanged(providerId);
     this.panel?.syncProviderEnablement(providerId);
-    this.panel?.refreshTitleModelOptions?.();
+    this.panel?.titleModel?.refreshOptions();
   }
 
   private async restartServiceForPromptChange(): Promise<void> {

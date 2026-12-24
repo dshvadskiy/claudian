@@ -6,6 +6,7 @@ import { type EventRef, Notice, Plugin } from 'obsidian';
 
 import type { NativeSessionArchiveSync } from './app/conversations/NativeSessionArchiveSync';
 import type { SessionMetadataLoader } from './app/conversations/SessionMetadataLoader';
+import type { ProfileService } from './app/profiles/ProfileService';
 import type { ProjectService } from './app/projects/ProjectService';
 import { createDefaultClaudianSettings } from './app/settings/defaultSettings';
 import { EnvironmentSettingsService } from './app/settings/EnvironmentSettingsService';
@@ -38,12 +39,13 @@ import {
   type ClaudianAPI,
   type ClaudianTurnEndedEvent,
   createClaudianAPI,
+  isPluginAPIAllowed,
   toClaudianWorkspaceEvent,
 } from './features/chat/session-messaging/ClaudianAPI';
 import { SessionMessagingService } from './features/chat/session-messaging/SessionMessagingService';
 import { createChatSessionRuntime } from './features/chat/sessions/createChatSessionRuntime';
 import { SessionRuntimePool } from './features/chat/sessions/SessionRuntimePool';
-import { ChatFontScale } from './features/chat/view/ChatFontScale';
+import { WindowAppearance } from './features/chat/view/WindowAppearance';
 import { createChatFocusCommand } from './features/chat/workspace/ChatFocusCommand';
 import { createChatTabCommands } from './features/chat/workspace/ChatTabCommands';
 import { ChatViewPublisher } from './features/chat/workspace/ChatViewPublisher';
@@ -75,6 +77,7 @@ export default class ClaudianPlugin extends Plugin {
   private storage!: SharedStorageService;
   private sessionMetadata!: SessionMetadataLoader;
   private nativeSessionArchives!: NativeSessionArchiveSync;
+  private profiles!: ProfileService;
   private projects!: ProjectService;
   private providerChatOptions!: ProviderChatOptionsReconciler;
   private inactiveSessionArchiver!: InactiveSessionArchiver;
@@ -96,15 +99,20 @@ export default class ClaudianPlugin extends Plugin {
       // A failed write restores the committed position; the panel stays where it was dropped.
       void this.settingsCoordinator.mutate((draft) => { draft.zenModePosition = position; }).catch(() => undefined);
     },
+    getHistoryHeight: () => this.settings.zenModeHistoryHeight,
+    saveHistoryHeight: (height) => {
+      // A failed write restores the committed height; the panel stays as resized.
+      void this.settingsCoordinator.mutate((draft) => { draft.zenModeHistoryHeight = height; }).catch(() => undefined);
+    },
   });
-  private readonly fontScale = new ChatFontScale({
+  private readonly appearance = new WindowAppearance({
     workspace: this.app.workspace,
-    getPercent: () => this.settings.chatFontScale,
+    getSettings: () => this.settings,
   });
   private readonly chatViews = new ChatViewPublisher({
     views: this.views,
     zenMode: this.zenMode,
-    fontScale: this.fontScale,
+    appearance: this.appearance,
     inactiveSessions: { request: () => this.inactiveSessionArchiver.request() },
     hasLoadedAllSessionMetadata: () => this.sessionMetadata.hasLoadedAll,
   });
@@ -122,13 +130,23 @@ export default class ClaudianPlugin extends Plugin {
     | null = null;
   private appProcessQuitRef: EventRef | null = null;
 
+  private readonly onAppExit = () => {
+    // Record unsent messages synchronously. Obsidian skips plugin unload on reload and quit.
+    try {
+      this.sessionMessaging?.beginShutdown();
+      this.sessionRuntimes?.beginShutdown();
+    } finally {
+      terminateAppProcesses();
+    }
+  };
+
   async onload() {
     StartupProfiler.startOnload();
     // Obsidian unloads no plugin on quit or reload, so launched processes end from hooks that still run.
     // `pagehide` runs at both, unlike `beforeunload`, which also fires for a link navigation Obsidian cancels;
     // workspace `quit` covers a quit whose save task never settles, where the page is never hidden.
-    window.addEventListener('pagehide', terminateAppProcesses);
-    this.appProcessQuitRef = this.app.workspace.on('quit', () => terminateAppProcesses());
+    window.addEventListener('pagehide', this.onAppExit);
+    this.appProcessQuitRef = this.app.workspace.on('quit', this.onAppExit);
     try {
       this.applicationLoad = StartupProfiler.runAsync('settings-load', () => this.loadApplication());
       try {
@@ -139,7 +157,7 @@ export default class ClaudianPlugin extends Plugin {
       // Unloaded while loading: shutdown owns the domains just built, and nothing may register after cleanup ran.
       if (this.isUnloading) return;
       this.zenMode.start();
-      this.fontScale.start();
+      this.appearance.start();
       // Provider workspace services are initialized lazily on first use.
 
       this.registerView(
@@ -235,13 +253,13 @@ export default class ClaudianPlugin extends Plugin {
 
   onunload(): void {
     this.lifetime.abort();
-    window.removeEventListener('pagehide', terminateAppProcesses);
+    window.removeEventListener('pagehide', this.onAppExit);
     if (this.appProcessQuitRef) this.app.workspace.offref(this.appProcessQuitRef);
     this.appProcessQuitRef = null;
     this.fenceLoadedDomains();
     // Return any zen presentation to its view before asynchronous shutdown.
     this.zenMode.dispose();
-    this.fontScale.dispose();
+    this.appearance.dispose();
     if (this.sessionInputCleanup?.phase === 'scheduled') {
       window.clearTimeout(this.sessionInputCleanup.timer);
       this.sessionInputCleanup = null;
@@ -282,6 +300,7 @@ export default class ClaudianPlugin extends Plugin {
     this.storage = domains.storage;
     this.sessionMetadata = domains.sessionMetadata;
     this.nativeSessionArchives = domains.nativeSessionArchives;
+    this.profiles = domains.profiles;
     this.projects = domains.projects;
     this.deferredReconciliation = domains.deferredReconciliation;
     // Project sections and chips render from live records, so record changes refresh session lists.
@@ -329,23 +348,27 @@ export default class ClaudianPlugin extends Plugin {
       settings,
       environment,
       agentSkills: this.agentSkills,
+      profiles: domains.profiles,
       conversations: domains.conversations,
       views: this.views,
       notifyProviderChatOptionsChanged,
     };
     this.featureHost = new ClaudianFeatureHost(featureDomains);
     this.sessionRuntimes = new SessionRuntimePool({
-      createRuntime: (identity, claim) => createChatSessionRuntime(this.chatHost, identity, claim),
+      createRuntime: (identity, claim) => createChatSessionRuntime(
+        this.chatHost, identity, claim, id => domains.conversationRepository.readNativeHistoryRevision(id),
+      ),
       releaseHistory: (id, canRelease) => domains.conversationRepository.releaseHistory(id, canRelease),
-      readNativeHistoryRevision: id => domains.conversationRepository.readNativeHistoryRevision(id),
       // Returning to a recent session skips reloading and parsing its transcript.
       retainedDetachedSessions: 3,
       onChanged: () => this.chatViews.notifyConversationListChanged(),
       onStatusChanged: () => this.chatViews.notifySessionStatusChanged(),
       onTurnEnded: sessionId => {
+        if (!isPluginAPIAllowed(this.settings)) return;
         this.app.workspace.trigger(CLAUDIAN_TURN_ENDED_EVENT, { sessionId } satisfies ClaudianTurnEndedEvent);
       },
       onSessionSignal: (sessionId, signal) => {
+        if (!isPluginAPIAllowed(this.settings)) return;
         const event = toClaudianWorkspaceEvent(sessionId, signal);
         this.app.workspace.trigger(event.name, event.payload);
       },
@@ -375,6 +398,7 @@ export default class ClaudianPlugin extends Plugin {
     });
     this.chatHost = new ClaudianChatFeatureHost({
       ...featureDomains,
+      openProfilesSettings: () => this.settingsTab?.openProfiles(this.manifest.id),
       sessionRuntimes: this.sessionRuntimes,
       sessionMessaging: this.sessionMessaging,
       conversationLifecycle: this.conversationLifecycle,
@@ -382,6 +406,7 @@ export default class ClaudianPlugin extends Plugin {
       chatModelSelection: domains.chatModelSelection,
       zenMode: this.zenMode,
       projects: domains.projects,
+      refreshModelControls: providerId => this.chatViews.refreshModelSelector(providerId),
     });
     this.inactiveSessionArchiver = new InactiveSessionArchiver(this.chatHost);
   }
@@ -410,6 +435,7 @@ export default class ClaudianPlugin extends Plugin {
       await this.sessionMessaging?.dispose();
       await this.sessionRuntimes?.dispose().catch(() => undefined);
       await this.nativeSessionArchives?.dispose();
+      await this.profiles?.dispose();
       await this.projects?.dispose();
     } finally {
       try {

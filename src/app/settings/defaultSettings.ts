@@ -23,6 +23,7 @@ export const DEFAULT_CLAUDIAN_SETTINGS: ClaudianSettings = {
   titleGenerationModel: '',
   showTabTitlesByDefault: true,
   chatFontScale: 100,
+  colorBlindFriendlyColors: false,
 
   excludedTags: [],
   mediaFolder: '',
@@ -59,6 +60,7 @@ export const DEFAULT_CLAUDIAN_SETTINGS: ClaudianSettings = {
   chatViewPlacement: 'right-sidebar',
   enableZenMode: true,
   zenModePosition: null,
+  zenModeHistoryHeight: null,
   enableDualPane: true,
   dualPaneSide: 'right',
   restoreTabsOnStartup: true,

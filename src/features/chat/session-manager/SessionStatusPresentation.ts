@@ -1,3 +1,4 @@
+import { mostUrgentStatus, SESSION_STATUS_ICONS, type SessionStatusKind, sessionStatusKind } from '@/features/chat/state/sessionStatus';
 import type { TabAttention } from '@/features/chat/state/types';
 
 export type HistoryConversationOpenState = 'closed' | 'open' | 'current';
@@ -10,8 +11,6 @@ export type HistoryConversationStatus = {
   tabIndex?: number;
 };
 
-export type SessionStatusIndicatorKind = 'action-required' | 'error' | 'running' | 'unread';
-
 /** Surface flags that decide how a session row presents its status. */
 export interface SessionStatusDisplay {
   showAttentionState?: boolean;
@@ -19,15 +18,11 @@ export interface SessionStatusDisplay {
   sessionScope?: 'active' | 'archived';
 }
 
-/** A null icon is drawn by the indicator's own styles. */
-const INDICATOR_PRESENTATION: Readonly<Record<SessionStatusIndicatorKind, {
-  icon: string | null;
-  label: string;
-}>> = {
-  'action-required': { icon: 'alert-circle', label: 'Needs your input' },
-  error: { icon: 'x-circle', label: 'Stopped with an error' },
-  running: { icon: 'loader-2', label: 'Running' },
-  unread: { icon: null, label: 'Unread' },
+const INDICATOR_LABELS: Readonly<Record<SessionStatusKind, string>> = {
+  'action-required': 'Needs your input',
+  error: 'Stopped with an error',
+  running: 'Running',
+  unread: 'Unread',
 };
 
 /** Archived rows never present attention, even when their tab still carries it. */
@@ -46,38 +41,25 @@ export function isCompletedReview(attention: TabAttention | undefined): boolean 
 export function sessionIndicatorKind(
   status: HistoryConversationStatus,
   display: SessionStatusDisplay,
-): SessionStatusIndicatorKind | null {
+): SessionStatusKind | null {
   if (display.showOpenStateLabels !== false) return null;
 
-  const showAttention = canShowAttention(display);
-  if (showAttention && status.attention?.kind === 'action-required') {
-    return 'action-required';
-  }
-  if (status.isRunning) return 'running';
-  if (showAttention && status.attention?.kind === 'review') {
-    return status.attention.outcome === 'error' ? 'error' : 'unread';
-  }
-  return null;
+  return sessionStatusKind(status.isRunning, canShowAttention(display) ? status.attention : undefined);
 }
 
 /** A group shows its most urgent member badge, in the same order as a row. */
 export function groupIndicatorKind(
   statuses: readonly HistoryConversationStatus[],
   display: SessionStatusDisplay,
-): SessionStatusIndicatorKind | null {
-  const kinds = statuses.map(status => sessionIndicatorKind(status, display));
-  if (kinds.includes('action-required')) return 'action-required';
-  if (kinds.includes('running')) return 'running';
-  if (kinds.includes('error')) return 'error';
-  if (kinds.includes('unread')) return 'unread';
-  return null;
+): SessionStatusKind | null {
+  return mostUrgentStatus(statuses.map(status => sessionIndicatorKind(status, display)));
 }
 
-export function indicatorPresentation(kind: SessionStatusIndicatorKind): {
+export function indicatorPresentation(kind: SessionStatusKind): {
   icon: string | null;
   label: string;
 } {
-  return INDICATOR_PRESENTATION[kind];
+  return { icon: SESSION_STATUS_ICONS[kind], label: INDICATOR_LABELS[kind] };
 }
 
 export function sessionItemIcon(

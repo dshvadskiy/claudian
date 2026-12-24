@@ -133,12 +133,21 @@
       "generating": "正在生成可视化内容…",
       "frameTitle": "交互式组件",
       "showSource": "显示组件源代码",
+      "reset": "重置组件",
+      "expand": "展开组件",
+      "collapse": "收起组件",
+      "noVisibleData": "图表中没有可见数据",
       "scriptError": "组件脚本错误：{message}"
     },
     "backgroundTasks": {
       "title": "后台任务",
       "running": "{count} 个运行中",
       "agents": "代理 ({count})",
+      "waiting": "需要输入 ({count})",
+      "needsInput": "需要输入",
+      "unread": "未读",
+      "idle": "空闲",
+      "parent": "父会话",
       "clearFinished": "清除已完成",
       "collapse": "收起",
       "open": "打开 {description}",
@@ -177,6 +186,7 @@
       "regionLabel": "Claudian 聊天",
       "showHistory": "显示对话",
       "move": "移动聊天面板",
+      "resizeHeight": "调整聊天面板高度",
       "working": "处理中…",
       "thinking": "思考中…",
       "interrupted": "已中断",
@@ -281,10 +291,11 @@
       "updatePinnedFailed": "无法更新已置顶的关联内容"
     },
     "selectedContext": {
-      "line": "已选择 {count} 行",
-      "lines": "已选择 {count} 行",
-      "node": "已选择 {count} 个节点",
-      "nodes": "已选择 {count} 个节点"
+      "line": "{count} 行",
+      "lines": "{count} 行",
+      "node": "{count} 个节点",
+      "nodes": "{count} 个节点",
+      "open": "点击打开"
     },
     "questions": {
       "expiresIn": "{seconds} 秒后过期",
@@ -345,6 +356,8 @@
       "enteringPlan": "正在进入规划模式",
       "planComplete": "规划完成",
       "messageAgent": "向 Agent 发送消息",
+      "listProfiles": "列出配置档",
+      "createSession": "创建会话",
       "listDestinations": "列出目标",
       "messageSession": "向会话发送消息",
       "stopSession": "停止会话",
@@ -634,7 +647,6 @@
       "unsupportedType": "不支持的图片格式。",
       "attachFailed": "添加图片附件失败。",
       "label": "图片",
-      "numbered": "图片 {number}",
       "attachment": "图片附件：{name} · {size}",
       "fileNotFound": "{message}（文件不存在）",
       "permissionDenied": "{message}（无访问权限）",
@@ -661,6 +673,7 @@
     },
     "sessionMessage": {
       "undelivered": "无法投递来自 {senders} 的消息。",
+      "undeliveredPlugin": "无法投递来自其他插件的消息。",
       "fromLabel": "来自会话："
     },
     "lifecycleFeedback": {
@@ -678,6 +691,9 @@
     },
     "sessionTools": {
       "noSessions": "没有会话",
+      "profile": "配置档",
+      "noProfiles": "暂无配置档",
+      "archived": "已归档",
       "thisSession": "本会话",
       "truncated": "还有更多会话未显示",
       "recipient": "接收方",
@@ -687,6 +703,8 @@
       "openSession": "打开会话 {sessionId}",
       "openProviderSession": "打开 {provider} 会话 {sessionId}",
       "sessionMissing": "该会话已不存在。",
+      "profileMention": "配置档：{name}",
+      "profileMissing": "配置档“{name}”已不存在。",
       "mentionFailed": "无法提及会话“{title}”：{reason}",
       "openFailed": "无法打开会话：{message}",
       "openUnavailable": "无法从此处打开会话。",
@@ -739,12 +757,20 @@
       "showNumber": "显示编号",
       "showName": "显示名称",
       "showTitle": "显示标题",
-      "moveLeft": "向左移动",
-      "moveRight": "向右移动",
       "closeTab": "关闭标签页",
+      "newGroup": "新建分组",
+      "defaultGroupName": "分组",
+      "moveToGroup": "移动到“{name}”",
+      "moveToAnyGroup": "移动到",
+      "leaveGroup": "从分组中移除",
+      "renameGroup": "重命名分组…",
+      "groupName": "分组名称",
+      "groupTabs": "{name}，{count} 个标签页",
+      "groupTabsPlural": "{name}，{count} 个标签页",
+      "ungroup": "取消分组",
+      "closeGroup": "关闭分组中的标签页",
       "undoClose": "撤销",
       "undoCloseName": "撤销关闭 {title}",
-      "active": "当前",
       "needsInput": "需要你输入",
       "working": "处理中",
       "errorReview": "因错误而停止，可供查看",
@@ -889,9 +915,34 @@
     "followUpPlaceholder": "提出修改要求，或按 Enter 接受"
   },
   "settings": {
+    "profiles": {
+      "label": "配置档",
+      "help": "可重复使用的聊天设置。在新聊天的模型选择器中选择配置档。",
+      "add": "添加配置档",
+      "edit": "编辑{name}",
+      "duplicate": "复制{name}",
+      "reorder": "调整 {name} 的顺序；拖动或使用方向键",
+      "delete": "删除{name}",
+      "confirm": "删除“{name}”？相关聊天将不再使用此配置档的提示词。",
+      "title": "编辑配置档",
+      "name": "名称",
+      "description": "描述",
+      "effort": "思考强度",
+      "prompt": "提示词",
+      "hint": "添加在自定义指令之后。留空则仅切换上方设置。",
+      "required": "请输入配置档名称。",
+      "duplicateName": "已存在同名配置档。",
+      "failure": "无法更新配置档。",
+      "disabled": "提供商已禁用",
+      "back": "返回",
+      "saveCurrent": "将当前设置保存为配置档",
+      "manage": "管理配置档",
+      "none": "仅关闭配置档提示词"
+    },
     "tabs": {
       "general": "通用",
       "providers": "提供商",
+      "profiles": "配置档",
       "skills": "技能"
     },
     "saveFailed": "无法保存设置。",
@@ -932,6 +983,10 @@
     "chatFontScale": {
       "name": "聊天字体大小",
       "desc": "按笔记字体大小的比例缩放聊天文本。100% 与笔记相同。"
+    },
+    "colorBlindFriendlyColors": {
+      "name": "色盲友好配色",
+      "desc": "用青色表示已完成的标签页和待办事项，蓝色表示其他成功状态和新增内容，黄色表示警告和等待输入。错误和删除的内容仍用红色表示。"
     },
     "autoTitle": {
       "name": "自动生成对话标题",
@@ -1025,8 +1080,8 @@
       "desc": "启动 Obsidian 或重新打开 Claudian 时，单栏模式下恢复所有标签页，双栏模式下仅恢复上次使用的标签页。"
     },
     "allowPluginAPIActions": {
-      "name": "允许其他插件通过插件 API 执行操作",
-      "desc": "允许其他已启用的插件通过 Claudian 的插件 API 发送提示词（会被视为你本人的输入）、停止正在运行的轮次、回答批准请求和问题、预填草稿，以及创建或打开会话。关闭时仍可读取会话和回复。"
+      "name": "允许其他插件使用插件 API",
+      "desc": "允许其他已启用的插件通过 Claudian 的插件 API 读取你的会话和配置档、实时跟踪回复、发送提示词（会被视为你本人的输入）、停止正在运行的轮次、回答批准请求和问题、预填草稿，以及创建或打开会话。关闭时，其他插件无法使用该 API。"
     },
     "sessionAutoArchiveAfter": {
       "name": "自动归档不活跃会话",

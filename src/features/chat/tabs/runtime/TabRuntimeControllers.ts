@@ -1,7 +1,8 @@
 import type { Component } from 'obsidian';
 
+import { detectSideChatCommand, isSideChatCommandSupported } from '@/core/commands/builtInCommands';
 import { BackgroundTasksControl } from '@/features/chat/background-tasks/BackgroundTasksControl';
-import { ComposerDraftController } from '@/features/chat/composer/ComposerDraftController';
+import { collectLinkedSessions, stopLinkedSession } from '@/features/chat/background-tasks/LinkedSession';
 import { PromptHistoryNavigation } from '@/features/chat/composer/PromptHistoryNavigation';
 import { BrowserSelectionController } from '@/features/chat/input/BrowserSelectionController';
 import { BuiltInCommandController } from '@/features/chat/input/BuiltInCommandController';
@@ -56,17 +57,21 @@ export function buildTabRuntimeControllers(
   options.registerCleanup('tab message renderer', () => renderer.dispose());
   const sessionRuntime = core.session.runtime;
   const fullHeight = new FullHeightLease();
+  const linkedSessions = () => collectLinkedSessions(plugin, sessionRuntime.conversationId);
   const backgroundTasks = new BackgroundTasksControl(dom.inputComposerEl, {
-    getTasks: () => model.backgroundTasks,
-    stop: task => task.origin.kind === 'provider'
-      ? sessionRuntime.stopBackgroundTask(task.origin.taskId)
-      : Promise.reject(new Error('Only provider tasks can be stopped.')),
+    getTasks: () => model.listBackgroundTasks(linkedSessions()),
+    stop: ({ origin }) => {
+      if (origin.kind === 'provider') return sessionRuntime.stopBackgroundTask(origin.taskId);
+      if (origin.kind === 'session') return stopLinkedSession(plugin, origin.sessionId);
+      return Promise.reject(new Error('An agent only the transcript records cannot be stopped.'));
+    },
+    openSession: id => { if (isRuntimeLive(runtimeRef.requirePublished())) void openConversation(id); },
     getAgent: identity => model.transcriptAgent(identity),
     getNestedAgent: (parent, toolCallId) => model.nestedAgent(parent, toolCallId),
     resolveAgentCall: (toolCall, siblings) => model.resolveAgentCall(toolCall, siblings),
     attachContent: rootEl => renderer.createContentSurface(rootEl),
     getProgress: toolCallId => model.subagentManager.getProgress(toolCallId),
-    clearFinished: () => model.clearFinished(),
+    clearFinished: () => model.clearFinished(linkedSessions()),
     restoreAgent: identity => model.restoreAgent(identity),
     returnFocus: () => dom.inputEl.focus(),
   }, fullHeight, dom.inputContainerEl);
@@ -90,6 +95,22 @@ export function buildTabRuntimeControllers(
     onQuote: (text) => {
       runtimeRef.requirePublished().session.claimUserOwnership();
       appendQuoteToComposer(dom.inputEl, formatSelectionQuote(text));
+    },
+    sideChat: {
+      label: t('chat.sideChat.title'),
+      isAvailable: () => isSideChatCommandSupported(getSessionCapabilities(core, plugin)),
+      onAsk: (text) => {
+        runtimeRef.requirePublished().session.claimUserOwnership();
+        const quote = formatSelectionQuote(text);
+        conversationController.cancelBranchDraft();
+        sideChatController.expand();
+        // Without a side chat the command starts one when sent; a pending command takes further quotes.
+        if (sideChatController.destination === 'side' || detectSideChatCommand(dom.inputEl.value)) {
+          appendQuoteToComposer(dom.inputEl, quote);
+        } else {
+          drafts.restore('main', { content: `/side ${quote}\n\n` }, { merge: true, focus: true, notify: true });
+        }
+      },
     },
   });
   options.registerCleanup('tab message quote controller', () => messageQuoteController.dispose());
@@ -119,11 +140,7 @@ export function buildTabRuntimeControllers(
   options.registerCleanup('tab composer selections', () => composerSelections.stop());
 
 
-  const drafts = new ComposerDraftController({
-    getInput: () => dom.inputEl,
-    getImages: () => ui.imageContextManager,
-    getDestination: () => sideChatController.destination,
-  });
+  const { drafts } = core.session.runtime;
   const builtInCommandController = new BuiltInCommandController({
     plugin,
     getCurrentConversationId: () => state.currentConversationId,
@@ -208,7 +225,10 @@ export function buildTabRuntimeControllers(
         applyProviderUIGating(tab, plugin);
         syncComposerDropdownForProvider(tab, plugin, core.providerCatalogResolver);
         break;
-      case 'project': ui.projectChip.refresh(); break;
+      case 'draftContext':
+        ui.projectChip.refresh();
+        ui.modelSelector.updateDisplay();
+        break;
       case 'tasks': backgroundTasks.refresh(); break;
       case 'agentActivity': backgroundTasks.refreshActivity(); break;
       case 'destination':
@@ -245,7 +265,13 @@ export function buildTabRuntimeControllers(
       inputController, builtInCommandController, promptHistoryNavigation, sideChatController, backgroundTasks, fullHeight },
     presentation: {
       renderer, messagesEl: dom.messagesEl, queueIndicatorEl: dom.queueIndicatorEl,
-      drafts, selections: composerSelections, builtInCommands: builtInCommandController,
+      composer: {
+        getInput: () => dom.inputEl,
+        getImages: () => ui.imageContextManager,
+        getDestination: () => sideChatController.destination,
+        onShown: () => sideChatController.handleComposerInput(),
+      },
+      selections: composerSelections, builtInCommands: builtInCommandController,
       suggestions: ui.promptSuggestion,
       vaultIndex: ui.fileContextManager,
       side: { component, composerEl: dom.inputComposerEl, inputWrapperEl: dom.inputWrapper, getInputEl: () => dom.inputEl, fullHeight },

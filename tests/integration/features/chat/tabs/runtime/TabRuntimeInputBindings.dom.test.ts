@@ -6,6 +6,7 @@ import { holdResponse } from '@test/helpers/ConversationPorts';
 import { triggerResize } from '@test/helpers/dom/ResizeObserver';
 import { followsGrowth } from '@test/helpers/dom/transcriptGeometry';
 import { createChatFeatureHost } from '@test/helpers/features/chat/ChatFeatureHostFixture';
+import { sessionMail } from '@test/helpers/features/chat/sessionMail';
 import { createSessionRuntimePool } from '@test/helpers/features/chat/SessionRuntimePoolHarness';
 import { createHarness, releaseSideChatHarnesses } from '@test/helpers/features/chat/SideChatDOMHarness';
 import { testDate } from '@test/helpers/testClock';
@@ -44,6 +45,7 @@ beforeEach(async () => {
     getActiveEnvironmentVariables: () => '',
     getConversationSummary: () => conversation,
     getConversationMetadata: () => conversation,
+    getConversationById: async () => conversation,
     getConversationList: () => [{ ...conversation, messageCount: conversation.messages.length, preview: '' }],
     renameConversation: async () => undefined,
     updateConversation: async () => undefined,
@@ -60,6 +62,7 @@ beforeEach(async () => {
     getProviderCatalogConfig: () => null, isRuntimeLive: () => true,
     openConversation: async () => {}, startNewConversation: async () => {},
   });
+  await tab.session.runtime.model.hydrate();
   vi.useFakeTimers();
   releaseResponse = holdResponse(tab.session.runtime.turns);
   Object.defineProperties(tab.dom.messagesEl, {
@@ -356,7 +359,7 @@ it('lets Escape Stop discard a pending mailbox while no response is active', asy
   // Navigation blocks dispatch without publishing a running response.
   let finishNavigation!: () => void;
   const navigation = tab.session.runtime.runConversationNavigation(() => new Promise<void>(resolve => { finishNavigation = resolve; }));
-  expect(await mailbox.deliver({ message: { from: 'Other session', sessionId: 'other', text: 'Pending request' }, signal: new AbortController().signal })).toBe('queued');
+  expect(await mailbox.deliver({ message: sessionMail({ from: 'Other session', sessionId: 'other', text: 'Pending request' }), signal: new AbortController().signal })).toBe('queued');
   expect(tab.session.runtime.isWorking).toBe(false);
   expect(mailbox.hasPending).toBe(true);
   const input = getByRole(tab.dom.inputComposerEl, 'textbox');
@@ -382,7 +385,7 @@ it('dispatches pending mailbox work after the last busy-main reference preparati
   const preparing = tab.controllers.inputController.sendMessage();
   expect(load).toHaveBeenCalledWith(['conv-1-source']);
   expect(tab.controllers.inputController.isPreparingMainTurn).toBe(true);
-  expect(await mailbox.deliver({ message: { from: 'Other session', sessionId: 'other', text: 'Mailbox request' }, signal: new AbortController().signal })).toBe('queued');
+  expect(await mailbox.deliver({ message: sessionMail({ from: 'Other session', sessionId: 'other', text: 'Mailbox request' }), signal: new AbortController().signal })).toBe('queued');
   await releaseResponse();
   vi.useRealTimers();
   expect(tab.session.runtime.turns.isActive).toBe(false);
@@ -408,7 +411,7 @@ it('wakes the mailbox when the user withdraws their queued input', async () => {
   tab.dom.inputEl.value = 'User follow-up';
   await tab.controllers.inputController.sendMessage();
   const mailbox = tab.session.runtime.mailbox!;
-  expect(await mailbox.deliver({ message: { from: 'Other session', sessionId: 'other', text: 'Mailbox request' }, signal: new AbortController().signal })).toBe('queued');
+  expect(await mailbox.deliver({ message: sessionMail({ from: 'Other session', sessionId: 'other', text: 'Mailbox request' }), signal: new AbortController().signal })).toBe('queued');
   await releaseResponse();
   vi.useRealTimers();
   expect(tab.session.runtime.turns.isActive).toBe(false);

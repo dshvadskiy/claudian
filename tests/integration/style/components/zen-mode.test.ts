@@ -48,6 +48,7 @@ describe('Zen mode styles', () => {
   const css = [
     'src/style/base/container.css',
     'src/style/components/history.css',
+    'src/style/components/messages.css',
     'src/style/components/input.css',
     'src/style/components/toolcalls.css',
     'src/style/components/composer-editor.css',
@@ -84,6 +85,7 @@ describe('Zen mode styles', () => {
         </div>
         <div class="claudian-container claudian-zen">
           <div class="claudian-zen-drawer">
+            <button type="button" class="claudian-zen-resize-handle" aria-label="Resize chat panel height"></button>
             <div class="claudian-zen-history">
               <div class="claudian-messages-wrapper"><div class="claudian-messages"></div></div>
             </div>
@@ -144,6 +146,42 @@ describe('Zen mode styles', () => {
 
     button.setAttribute('aria-expanded', 'true');
     expect(look()).toEqual({ color: 'var(--text-normal)', background: 'rgba(0, 0, 0, 0)' });
+  });
+
+  it('centers the lent history button on the controls row and aligns its leading inset with the toolbar and editor', () => {
+    const panel = renderPanel();
+    const button = panel.querySelector<HTMLElement>('.claudian-history-btn')!;
+    const wrapper = panel.querySelector<HTMLElement>('.claudian-input-wrapper')!;
+    const toolbar = panel.querySelector<HTMLElement>('.claudian-input-toolbar')!;
+    const style = (el: Element) => window.getComputedStyle(el);
+
+    const wrapperBorder = Number.parseFloat(style(wrapper).borderBottomWidth || style(wrapper).border);
+    const expectedCenter = wrapperBorder + Number.parseFloat(style(toolbar).minHeight) / 2;
+    const expectedStart = wrapperBorder + 6 + Number.parseFloat(style(toolbar).paddingRight);
+    expect({ expectedCenter, expectedStart }).toEqual({ expectedCenter: 17, expectedStart: 13 });
+    expect({
+      insetStart: style(button).getPropertyValue('inset-inline-start'),
+      bottom: style(button).bottom,
+      transform: style(button).transform,
+    }).toEqual({
+      insetStart: `calc(${expectedStart}px + var(--claudian-zen-sessions-start, 0px))`,
+      bottom: `var(--claudian-zen-sessions-center, ${expectedCenter}px)`,
+      transform: 'translateY(50%)',
+    });
+  });
+
+  it('keeps symmetric inline insets on assistant messages and user bubbles in the zen transcript drawer', () => {
+    const panel = renderPanel();
+    const messages = panel.querySelector<HTMLElement>('.claudian-messages')!;
+    const assistant = messages.createDiv({ cls: 'claudian-message claudian-message-assistant' });
+    const messagesStyle = window.getComputedStyle(messages);
+    const assistantStyle = window.getComputedStyle(assistant);
+
+    expect({
+      start: messagesStyle.getPropertyValue('padding-inline-start') || messagesStyle.getPropertyValue('padding-inline'),
+      end: messagesStyle.getPropertyValue('padding-inline-end') || messagesStyle.getPropertyValue('padding-inline'),
+    }).toEqual({ start: '14px', end: '14px' });
+    expect(assistantStyle.getPropertyValue('padding-inline')).toBe('0');
   });
 
   it('opens the lent history menu toward the side with room, as the composer menus do', () => {
@@ -308,12 +346,15 @@ describe('Zen mode styles', () => {
     expect(['', '0']).toContain(style(editor).order);
     expect([style(row).order, style(toolbar).order]).toEqual(['1', '2']);
 
-    // Attachments and controls center on their shared row, each with even vertical padding.
+    // Attachments and controls center on their shared row, each with even vertical space around its content.
     expect(style(composer.querySelector('.claudian-input-wrapper')!).alignItems).toBe('center');
-    for (const el of [row, toolbar]) {
-      expect({ align: style(el).alignItems, top: style(el).paddingTop, bottom: style(el).paddingBottom })
-        .toEqual({ align: 'center', top: '4px', bottom: '4px' });
-    }
+    expect({ align: style(toolbar).alignItems, top: style(toolbar).paddingTop, bottom: style(toolbar).paddingBottom })
+      .toEqual({ align: 'center', top: '4px', bottom: '4px' });
+    const chip = style(row.querySelector('.claudian-context-chip')!);
+    expect([
+      parseFloat(style(row).paddingTop) + parseFloat(chip.marginTop),
+      parseFloat(style(row).paddingBottom) + parseFloat(chip.marginBottom),
+    ]).toEqual([4, 4]);
     expect({ grow: style(row).flexGrow, basis: style(row).flexBasis }).toEqual({ grow: '1', basis: '0px' });
   });
 
@@ -329,9 +370,9 @@ describe('Zen mode styles', () => {
 
     row.classList.add('claudian-context-row--expanded');
     expect(style(toolbar).alignSelf).toBe('flex-start');
-    // Same top edge and padding, and a control line as tall as one 24px chip line.
+    // Same top edge and space above the content, and a control line as tall as one 24px chip line.
     const chip = style(row.querySelector('.claudian-context-chip')!);
-    expect(style(toolbar).paddingTop).toBe(style(row).paddingTop);
+    expect(parseFloat(style(toolbar).paddingTop)).toBe(parseFloat(style(row).paddingTop) + parseFloat(chip.marginTop));
     expect({ sizing: style(toolbar).boxSizing, minHeight: style(toolbar).minHeight, chip: chip.height })
       .toEqual({ sizing: 'border-box', minHeight: '32px', chip: '24px' });
   });
@@ -344,11 +385,9 @@ describe('Zen mode styles', () => {
     const menu = window.getComputedStyle(within(composer).getByRole('dialog', { name: 'Model options' }));
     expect({ start: menu.getPropertyValue('inset-inline-start'), end: menu.getPropertyValue('inset-inline-end') })
       .toEqual({ start: 'auto', end: '0' });
-    const placeholder = window.getComputedStyle(composer.querySelector('.cm-placeholder')!);
-    // A truncated single-line hint needs a block box without a wrapping caret.
-    expect(placeholder.display).toBe('inline-block');
-    expect({ whiteSpace: placeholder.whiteSpace, textOverflow: placeholder.textOverflow })
-      .toEqual({ whiteSpace: 'nowrap', textOverflow: 'ellipsis' });
+    // The hint is clamped to the lines the empty editor shows.
+    expect(window.getComputedStyle(composer.querySelector('.claudian-composer-editor')!)
+      .getPropertyValue('--claudian-composer-min-lines')).toBe('1');
   });
 
   it('drops the agent card\'s open-in-panel button, since zen has no background tasks panel', () => {
@@ -396,6 +435,7 @@ describe('Zen mode styles', () => {
       '.claudian-composer-editor',
       '.claudian-side-chat-status',
       '.claudian-zen-grip',
+      '.claudian-zen-resize-handle',
     ]) {
       expect([selector, pointerEvents(panel.querySelector(selector)!)]).toEqual([selector, 'auto']);
     }
@@ -414,6 +454,21 @@ describe('Zen mode styles', () => {
   it('subtracts status-bar clearance from the available panel height', () => {
     // jsdom cannot lay out the history, but this guards the TS/CSS property contract used to shrink it.
     expect(window.getComputedStyle(renderPanel()).maxHeight).toContain('var(--claudian-zen-bottom-clearance, 0px)');
+  });
+
+  it('uses the custom history height variable with stylesheet defaults as fallbacks', () => {
+    const panel = renderPanel();
+    const historyStyle = window.getComputedStyle(panel.querySelector('.claudian-zen-history')!);
+    expect(historyStyle.height).toBe('var(--claudian-zen-history-height, auto)');
+    expect(historyStyle.maxHeight).toBe('var(--claudian-zen-history-height, var(--claudian-zen-history-max-height))');
+  });
+
+  it('shows the drawer resize handle only while the transcript is expanded', () => {
+    const panel = renderPanel();
+    const handle = panel.querySelector('.claudian-zen-drawer > .claudian-zen-resize-handle')!;
+    expect(window.getComputedStyle(handle).display).toBe('none');
+    panel.classList.add('claudian-zen--expanded');
+    expect(window.getComputedStyle(handle).display).toBe('flex');
   });
 
   // Notes render behind the floating surfaces, so translucent themes must not show through them.

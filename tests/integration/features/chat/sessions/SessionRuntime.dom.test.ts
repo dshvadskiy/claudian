@@ -13,6 +13,7 @@ import { triggerResize } from '@test/helpers/dom/ResizeObserver';
 import { approvalDecisionOptions } from '@test/helpers/features/chat/approvalDecisionOptions';
 import { createChatFeatureHost } from '@test/helpers/features/chat/ChatFeatureHostFixture';
 import { createProjectsFake, projectRecord } from '@test/helpers/features/chat/ProjectsFake';
+import { sessionMail } from '@test/helpers/features/chat/sessionMail';
 import { createSessionRuntimePool, type RuntimePoolFixtureOptions } from '@test/helpers/features/chat/SessionRuntimePoolHarness';
 import { FakeSideBackend } from '@test/helpers/features/chat/SideChatSessionHarness';
 import { testDate } from '@test/helpers/testClock';
@@ -20,10 +21,11 @@ import { fireEvent, waitFor, within } from '@testing-library/dom';
 import { App, Component, Menu, Notice, TFile, TFolder } from 'obsidian';
 import type { Mock } from 'vitest';
 
+import type { ConversationBranchResult } from '@/core/execution';
+import { getChatSettingsSnapshot } from '@/core/providers/ChatSettings';
 import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import { ProviderWorkspaceRegistry } from '@/core/providers/ProviderWorkspaceRegistry';
 import type { ClaudianSettings, Conversation, ConversationMetadataSnapshot, ConversationMutablePatch } from '@/core/types';
-import { getChatSettingsSnapshot } from '@/features/chat/ChatSettings';
 import { SessionMessagingService } from '@/features/chat/session-messaging/SessionMessagingService';
 import { getSessionSettingsSnapshot, updateSessionProviderSettings, updateSessionReasoning } from '@/features/chat/sessions/sessionSettings';
 import { activateTab, destroyTab } from '@/features/chat/tabs/TabLifecycle';
@@ -58,13 +60,17 @@ async function setup(poolOptions: RuntimePoolFixtureOptions = {}) {
   const plugin = await createChatFeatureHost({
     sessionRuntimes: pool, bindSessionTools: id => messaging.bindSessionTools(id),
     app, settings,
-    getConversationSummary: () => conversation,
+    getConversationSummary: id => mentionable.get(id) ?? conversation,
     getConversationMetadata: id => id === conversation.id ? conversation : mentionable.get(id) ?? null,
     ensureConversationMetadataLoaded: vi.fn(async () => undefined),
     getConversationById: vi.fn(async () => ({ ...conversation, messages: structuredClone(nativeHistory) })),
     getConversationList: () => [{ ...conversation, messageCount: conversation.messages.length, preview: '' }], renameConversation: async () => undefined,
     findConversationAcrossViews: () => null,
-    updateConversation: async (_id: string, patch: ConversationMutablePatch) => { saves.push(structuredClone(patch)); },
+    updateConversation: async (id: string, patch: ConversationMutablePatch) => {
+      saves.push(structuredClone(patch));
+      const { messages: _messages, ...metadata } = patch;
+      Object.assign(mentionable.get(id) ?? conversation, metadata);
+    },
     executionPersistence: {
       registerExecutionBinding() {}, releaseExecutionBinding() {},
       assertConversationExecutionAuthority: async () => undefined,
@@ -73,15 +79,14 @@ async function setup(poolOptions: RuntimePoolFixtureOptions = {}) {
     projects: createProjectsFake(),
   });
   const workspace = await ProviderWorkspaceRegistry.ensureInitialized(plugin.providerHost, 'claude');
-  const attach = async (options: { blank?: boolean; openConversation?: (id: string) => Promise<void> } = {}) => {
+  const attach = async (options: { blank?: boolean; hydrate?: boolean; openConversation?: (id: string) => Promise<void> } = {}) => {
     const tab = await createTabRuntime({
       plugin, conversation: options.blank ? undefined : conversation, component: new Component(), containerEl: document.body.createDiv(),
       mentionDataProvider: new VaultMentionDataProvider(app), getProviderCatalogConfig: () => null,
       isRuntimeLive: () => true, openConversation: options.openConversation ?? (async () => undefined), startNewConversation: async () => undefined,
     });
-    await tab.session.runtime.model.hydrate();
+    if (options.hydrate !== false) await tab.session.runtime.model.hydrate();
     activateTab(tab);
-    tab.session.runtime.model.composer.commitRecovery();
     return tab;
   };
   return { attach, pool, plugin, backend, workspace, messaging, saves, statusChanges, mentionable, setNativeHistory: (messages: Conversation['messages']) => { nativeHistory = messages; } };
@@ -91,7 +96,8 @@ it('reattaches a held blank draft session, with its selections, to the next pres
   const h = (await setup());
   const first = await h.attach({ blank: true });
   const runtime = first.session.runtime;
-  runtime.providerSelections.set('claude', { permissionMode: 'yolo', serviceTier: 'default' });
+  await updateSessionProviderSettings(runtime, h.plugin, { selectedPermissionMode: 'yolo' });
+  await h.plugin.mutateSettings(settings => { settings.savedProviderPermissionMode.claude = 'manual'; });
   const hold = h.pool.holdDraft(runtime);
   await destroyTab(first);
   await new Promise<void>(resolve => setImmediate(resolve));
@@ -106,7 +112,7 @@ it('reattaches a held blank draft session, with its selections, to the next pres
   hold.release();
 
   expect(second.session.runtime).toBe(runtime);
-  expect(runtime.providerSelections.get('claude')?.permissionMode).toBe('yolo');
+  expect(getSessionSettingsSnapshot(second.session.runtime, h.plugin).permissionMode).toBe('yolo');
   await destroyTab(second);
 });
 
@@ -388,6 +394,27 @@ it('refuses a send through a provider session that cannot release yet and replac
   await destroyTab(second);
 });
 
+it('queues mailbox input while a native task prevents replacement after an external history change', async () => {
+  const s = await setupRevisionedSession();
+  s.provider.liveNativeTask = true;
+  await s.detach();
+  s.continueElsewhere();
+  const requested = s.h.backend.nextRequest(() => true);
+  const status = await s.h.messaging.sendAsUser('conversation', { text: 'Continue after CLI' });
+  expect(status).toBe('queued');
+  expect(s.provider.requests).toHaveLength(0);
+  expect(s.provider.disposeCalls).toBe(0);
+  s.provider.liveNativeTask = false;
+  s.provider.emitSessionEvent({ type: 'background_tasks_changed' });
+  const request = await requested;
+  expect(request.input).toEqual([{ type: 'text', text: 'Continue after CLI' }]);
+  expect(s.provider.disposeCalls).toBe(1);
+  expect(s.h.backend.latest).not.toBe(s.provider);
+  expect(s.runtime.model.state.messages.some(message => message.content === 'Reply from the CLI')).toBe(true);
+  s.h.backend.latest.complete();
+  await s.runtime.turns.drain();
+});
+
 it('counts a provider-started background turn as its own work, so a send during its live task still reaches the session', async () => {
   const s = await setupRevisionedSession();
   // A task notification: the provider writes and starts the turn before Claudian observes it.
@@ -568,6 +595,31 @@ it.each(['completed', 'pending'] as const)('learns an initially unknown native r
   await destroyTab(second);
 });
 
+it('reopening a new session during its first reply cannot establish a partial checkpoint', async () => {
+  let revision = 'partial';
+  const h = await setup({ readNativeHistoryRevision: async () => revision });
+  Object.assign(h.plugin, { createConversation: async () => h.plugin.getConversationSummary('conversation') });
+  const first = await h.attach({ blank: true });
+  const started = h.backend.nextRequest(() => true);
+  const sending = first.controllers.inputController.sendMessage({ destination: 'main', content: 'Start' });
+  await started;
+  const provider = h.backend.latest;
+  provider.liveNativeTask = true;
+  provider.beginNativeHistoryCheck = () => ({ classify: () => 'external', dispose() {} });
+  await destroyTab(first);
+  const second = await h.attach();
+  expect(second.session.runtime).toBe(first.session.runtime);
+  await second.session.runtime.history.drain();
+  revision = 'completed';
+  provider.complete();
+  await sending;
+  await second.session.runtime.history.drain();
+  expect(second.session.runtime.executionCoordinator.blocksSessionMessage).toBe(false);
+  revision = 'outside reply';
+  expect(await second.session.runtime.history.beforeWrite()).toBe('stale');
+  await destroyTab(second);
+});
+
 it('keeps a known baseline when native history changes during hydration', async () => {
   let revision = 'before';
   const h = await setup({ retainedDetachedSessions: 1, readNativeHistoryRevision: async () => revision });
@@ -662,6 +714,693 @@ function holdableRead(native: { revision: string }) {
     },
   };
 }
+
+async function startDuringSettlement(source: 'queued message' | 'composer', outside = false) {
+  const native = { revision: 'before' };
+  const gate = holdableRead(native);
+  const s = await setupRevisionedSession({ readNativeHistoryRevision: gate.read });
+  s.provider.liveNativeTask = true;
+  const requested = s.h.backend.nextRequest(() => true);
+  const first = s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'First' });
+  await requested;
+  const queued = source === 'queued message';
+  const status = queued ? await s.h.messaging.sendAsUser('conversation', { text: 'Next' }) : null;
+  expect(status).toBe(queued ? 'queued' : null);
+  const coordinator = s.runtime.executionCoordinator;
+  const execute = coordinator.execute.bind(coordinator);
+  const admitted = deferred<void>();
+  vi.spyOn(coordinator, 'execute').mockImplementation((...args) => {
+    admitted.resolve();
+    return execute(...args);
+  });
+  native.revision = 'after first';
+  const finishRead = gate.holdNext();
+  s.provider.complete();
+  await first;
+  await gate.held;
+  if (outside) native.revision = 'outside reply';
+  const next = s.h.backend.nextRequest(() => true);
+  const sending = queued ? undefined : s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'Next' });
+  await admitted.promise;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const earlyRequests = s.provider.requests.length;
+  finishRead.resolve();
+  expect(earlyRequests).toBe(1);
+  return { ...s, next, sending, native };
+}
+
+it.each(['queued message', 'composer'] as const)('orders the next %s after the preceding settlement read', async source => {
+  const s = await startDuringSettlement(source);
+  await s.next;
+  s.native.revision = 'after second';
+  s.provider.complete();
+  await s.sending;
+  await s.runtime.turns.drain();
+  await s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(false);
+  expect(s.provider.requests).toHaveLength(2);
+  await destroyTab(s.first);
+});
+
+it('rechecks for an outside write after the preceding settlement sampled the transcript', async () => {
+  const s = await startDuringSettlement('composer', true);
+  await s.sending;
+  expect(Notice).toHaveBeenLastCalledWith(t('chat.changedOutsideWithBackgroundTask'));
+  expect(s.provider.requests).toHaveLength(1);
+  await destroyTab(s.first);
+});
+
+it('invalidates only the binding that predates an outside change, even before the model reloads', async () => {
+  const s = await setupRevisionedSession({ releaseHistory: async () => false });
+  s.continueElsewhere();
+  const send = async (content: string) => {
+    const next = s.h.backend.nextRequest(() => true);
+    const sending = s.first.controllers.inputController.sendMessage({ destination: 'main', content });
+    await next;
+    s.native.revision = content;
+    s.h.backend.latest.complete();
+    await sending;
+    // Join the declined refresh before sending from the retained model.
+    await s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+  };
+  await send('First');
+  const replacement = s.h.backend.latest;
+  expect(replacement).not.toBe(s.provider);
+  await send('Second');
+  expect(s.h.backend.latest === replacement).toBe(true);
+  await s.runtime.history.drain();
+  s.continueElsewhere();
+  await send('Third');
+  expect(s.h.backend.latest).not.toBe(replacement);
+  await destroyTab(s.first);
+});
+
+it('retains an already queued delivery when the preflight detects an outside write and a live task', async () => {
+  const s = await startDuringSettlement('queued message', true);
+  await s.runtime.turns.drain();
+  expect(s.runtime.mailbox?.hasPending).toBe(true);
+  expect(s.provider.requests).toHaveLength(1);
+  s.provider.liveNativeTask = false;
+  s.provider.emitSessionEvent({ type: 'background_tasks_changed' });
+  expect((await s.next).input).toEqual([{ type: 'text', text: 'Next' }]);
+  expect(s.h.backend.latest).not.toBe(s.provider);
+  s.h.backend.latest.complete();
+  await s.runtime.turns.drain();
+  await destroyTab(s.first);
+});
+
+async function queueDuringUnreadableHistory() {
+  let firstSettled = false;
+  let postTurnReads = 0;
+  const unavailable = deferred<void>();
+  const s = await setupRevisionedSession({ readNativeHistoryRevision: async () => {
+    if (!firstSettled) return 'before';
+    if (++postTurnReads === 1) return 'after first';
+    if (postTurnReads === 2) {
+      unavailable.resolve();
+      return null;
+    }
+    return 'after first';
+  } });
+  s.provider.liveNativeTask = true;
+  const requested = s.h.backend.nextRequest(() => true);
+  const first = s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'First' });
+  await requested;
+  for (const text of ['Second', 'Third']) {
+    expect(await s.h.messaging.sendAsUser('conversation', { text })).toBe('queued');
+  }
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  firstSettled = true;
+  s.provider.complete();
+  await first;
+  await unavailable.promise;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  return s;
+}
+
+it('an interrupt gets its own history check without waiting for a lower priority message to retry', async () => {
+  const s = await queueDuringUnreadableHistory();
+  try {
+    await s.runtime.mailbox!.deliver({ message: { sender: { kind: 'user' }, text: 'Priority' }, mode: 'interrupt', signal: new AbortController().signal });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(s.provider.requests[1]?.input).toEqual([{ type: 'text', text: 'Priority' }]);
+    s.provider.complete();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(s.provider.requests[2]?.input).toEqual([{ type: 'text', text: 'Second' }]);
+  } finally {
+    s.runtime.stopForUser();
+    vi.useRealTimers();
+    await destroyTab(s.first);
+  }
+});
+
+it.each(['retry', 'stop'] as const)('retains queued messages during an unreadable preflight until %s', async action => {
+  const s = await queueDuringUnreadableHistory();
+  try {
+    expect(s.runtime.mailbox?.hasPending).toBe(true);
+    expect(s.provider.requests).toHaveLength(1);
+    // Runtime publications while the read is unavailable must not immediately resubmit.
+    s.runtime.publish('work');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(s.provider.requests).toHaveLength(1);
+    if (action === 'stop') s.runtime.stopForUser();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    if (action === 'retry') {
+      s.provider.complete();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      s.provider.complete();
+    }
+    await s.runtime.turns.drain();
+    expect(s.provider.requests.map(request => request.input)).toEqual(
+      (action === 'retry' ? ['First', 'Second', 'Third'] : ['First']).map(text => [{ type: 'text', text }]),
+    );
+    expect(s.runtime.mailbox?.hasPending).toBe(false);
+  } finally {
+    vi.useRealTimers();
+    await destroyTab(s.first);
+  }
+});
+
+async function attemptSend(s: Awaited<ReturnType<typeof setupRevisionedSession>>, content = 'Continue') {
+  const request = s.h.backend.nextRequest(() => true);
+  const sending = s.first.controllers.inputController.sendMessage({ destination: 'main', content });
+  const started = await Promise.race([request.then(() => true), sending.then(() => false)]);
+  if (started) s.h.backend.latest.complete();
+  await sending;
+  return started;
+}
+
+it('checks the entire change asynchronously at settlement and admission while retaining a job', async () => {
+  const s = await setupRevisionedSession();
+  s.provider.liveNativeTask = true;
+  s.provider.beginNativeHistoryCheck = () => ({
+    classify: async (previous, current) => previous === 'before' && current === 'title' ? 'local' : 'external',
+    dispose() {},
+  });
+  s.native.revision = 'title';
+  const next = s.h.backend.nextRequest(() => true);
+  const sending = s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'Continue' });
+  expect(await Promise.race([next.then(() => true), sending.then(() => false)])).toBe(true);
+  s.native.revision = 'outside and own reply';
+  s.provider.complete();
+  await sending;
+  await s.runtime.history.drain();
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(true);
+  expect(await attemptSend(s)).toBe(false);
+  await destroyTab(s.first);
+});
+
+it.each(['reject', 'timeout'] as const)('keeps the earlier checkpoint on lookup %s and recovers without replacing a retained task', async failure => {
+  const s = await setupRevisionedSession();
+  s.provider.liveNativeTask = true;
+  let recovered = false;
+  const signals: AbortSignal[] = [];
+  const held = deferred<'external'>();
+  s.provider.beginNativeHistoryCheck = () => ({
+    classify: (previous, _, _write, signal) => {
+      if (recovered) return previous === 'before' ? 'local' : 'external';
+      if (failure === 'reject') throw new Error('Page unavailable');
+      if (signal) signals.push(signal);
+      return held.promise;
+    },
+    dispose() {},
+  });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    s.native.revision = 'unverified change';
+    s.runtime.history.settled({ kind: 'automatic' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await s.runtime.history.drain();
+    const check = s.runtime.history.beforeWrite();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await check).toBe('unavailable');
+    expect(signals.map(signal => signal.aborted)).toEqual(failure === 'timeout' ? [true, true] : []);
+    recovered = true;
+    expect(await s.runtime.history.beforeWrite()).toBe('current');
+    held.resolve('external');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(false);
+    expect(s.provider.disposeCalls).toBe(0);
+  } finally {
+    vi.useRealTimers();
+    await destroyTab(s.first);
+  }
+});
+
+it('replaces an idle session once after a failed range lookup and checks the new binding before sending', async () => {
+  const s = await setupRevisionedSession();
+  s.provider.beginNativeHistoryCheck = () => ({
+    classify: async () => { throw new Error('History page unavailable'); },
+    dispose() {},
+  });
+  s.continueElsewhere();
+  expect(await attemptSend(s)).toBe(true);
+  expect(s.provider.disposeCalls).toBe(1);
+  expect(s.h.backend.latest.requests).toHaveLength(1);
+  await destroyTab(s.first);
+});
+
+it.each(['automatic turn', 'replacement'] as const)('discards an async decision overtaken by a new %s', async reason => {
+  const s = await setupRevisionedSession();
+  const started = deferred<void>();
+  const decision = deferred<'external'>();
+  s.provider.beginNativeHistoryCheck = () => ({
+    classify: () => { started.resolve(); return decision.promise; },
+    dispose() {},
+  });
+  s.native.revision = 'during lookup';
+  const check = s.runtime.history.beforeWrite();
+  await started.promise;
+  const coordinator = s.runtime.executionCoordinator;
+  if (reason === 'replacement') {
+    coordinator.markNativeHistoryChanged();
+    await coordinator.releaseForChangedHistory();
+    await coordinator.prepare();
+  } else {
+    s.provider.emitBackgroundEvent({ type: 'background_turn_started' });
+  }
+  expect(s.h.backend.latest === s.provider).toBe(reason === 'automatic turn');
+  decision.resolve('external');
+  expect(await check).toBe(reason === 'replacement' ? 'unavailable' : 'current');
+  expect(s.runtime.history.needsRefresh).toBe(false);
+  if (reason === 'automatic turn') {
+    s.provider.beginNativeHistoryCheck = undefined;
+    s.provider.emitBackgroundEvent({ type: 'background_turn_completed', reason: 'completed' });
+  }
+  await destroyTab(s.first);
+});
+
+async function settleWithWriterLease() {
+  const s = await setupRevisionedSession();
+  let writer = Symbol();
+  s.provider.beginNativeHistoryCheck = () => ({
+    exclusiveWriter: () => writer,
+    classify: (_previous, _current, write) => write ? 'unknown' : 'external',
+    dispose() {},
+  });
+  const requested = s.h.backend.nextRequest(() => true);
+  const sending = s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'Start' });
+  await requested;
+  s.native.revision = 'acknowledged';
+  s.provider.complete();
+  await sending;
+  await s.runtime.history.drain();
+  return { ...s, reacquire: () => { writer = Symbol(); } };
+}
+
+it('accepts late revisions only within one exclusive writer lease, including before a task wakes', async () => {
+  const s = await settleWithWriterLease();
+  s.provider.liveNativeTask = true;
+  s.native.revision = 'finalized';
+  await s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(false);
+  s.native.revision = 'task reminder';
+  expect(await attemptSend(s)).toBe(true);
+  await s.runtime.history.drain();
+  s.reacquire();
+  s.continueElsewhere();
+  expect(await attemptSend(s)).toBe(false);
+  expect(s.provider.requests).toHaveLength(2);
+  await destroyTab(s.first);
+});
+
+it('records late writes before idle release without claiming changes after release', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const s = await settleWithWriterLease();
+    s.native.revision = 'finalized';
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(s.provider.disposeCalls).toBe(1);
+    const loaded = vi.mocked(s.h.plugin.getConversationById).mock.calls.length;
+    await s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+    expect(s.h.plugin.getConversationById).toHaveBeenCalledTimes(loaded);
+    s.continueElsewhere();
+    await s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+    expect(s.first.dom.messagesEl.textContent).toContain('Reply from the CLI');
+    await destroyTab(s.first);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['rejected', 'authorized'] as const)('preserves outside work that arrives during %s handoff preparation', async result => {
+  const s = await setupRevisionedSession();
+  s.provider.liveNativeTask = true;
+  vi.spyOn(s.h.plugin.executionPersistence, 'assertConversationExecutionAuthority').mockImplementationOnce(async () => {
+    s.continueElsewhere();
+    if (result === 'rejected') throw new Error('Authority revoked');
+  });
+  expect(await attemptSend(s)).toBe(false);
+  expect(s.provider.requests).toHaveLength(0);
+  await s.detach();
+  const second = await s.h.attach();
+  expect(second.dom.messagesEl.textContent).toContain('Reply from the CLI');
+  await destroyTab(second);
+});
+
+it('refreshes the attached transcript after a send replaces an outdated native process', async () => {
+  const s = await setupRevisionedSession();
+  s.continueElsewhere();
+  expect(await attemptSend(s)).toBe(true);
+  expect(s.provider.disposeCalls).toBe(1);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(s.first.dom.messagesEl.textContent).toContain('Reply from the CLI');
+  await destroyTab(s.first);
+});
+
+it('does not turn a background interaction into a transcript write', async () => {
+  const s = await setupRevisionedSession();
+  s.continueElsewhere();
+  s.provider.emitBackgroundEvent({ type: 'background_turn_started', interactionOnly: true });
+  s.provider.emitBackgroundEvent({ type: 'background_turn_completed', reason: 'completed' });
+  await s.h.pool.whenSettled('conversation');
+  await s.detach();
+  const second = await s.h.attach();
+  expect(second.dom.messagesEl.textContent).toContain('Reply from the CLI');
+  await destroyTab(second);
+});
+
+it.each(['local', 'mixed'] as const)('uses request identity when a %s turn reaches disk after completion', async kind => {
+  const s = await setupRevisionedSession();
+  s.provider.liveNativeTask = true;
+  s.provider.beginNativeHistoryCheck = () => ({
+    classify: (previous, current, write) => previous === 'before' && current === 'local'
+      && write?.kind === 'turn' && write.turnId === turnId ? 'local' : 'external',
+    dispose: () => undefined,
+  });
+  const next = s.h.backend.nextRequest(() => true);
+  const sending = s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'Delayed' });
+  await next;
+  const turnId = s.provider.activeTurnId;
+  s.provider.complete();
+  await sending;
+  await s.runtime.history.drain();
+  s.native.revision = kind;
+  expect(await attemptSend(s)).toBe(kind === 'local');
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(kind === 'mixed');
+  await destroyTab(s.first);
+});
+
+it('does not claim an outside write when an unrelated agent ends without writing the parent transcript', async () => {
+  const s = await setupRevisionedSession();
+  s.continueElsewhere();
+  s.provider.emitSessionEvent({ type: 'subagent_updated', subagent: {
+    id: 'unrelated', description: 'Agent', mode: 'async', lifecycleSource: 'session', status: 'cancelled',
+    asyncStatus: 'cancelled', toolCalls: [], isExpanded: false,
+  } });
+  await s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+  expect(s.first.dom.messagesEl.textContent).toContain('Reply from the CLI');
+  expect(s.provider.disposeCalls).toBe(1);
+  await destroyTab(s.first);
+});
+
+it('reloads a retained unobservable session when its native revision first becomes available', async () => {
+  let revision: string | null = null;
+  const s = await setupRevisionedSession({ readNativeHistoryRevision: async () => revision });
+  await s.runtime.history.drain();
+  s.continueElsewhere();
+  revision = s.native.revision;
+  await s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+  expect(s.first.dom.messagesEl.textContent).toContain('Reply from the CLI');
+  expect(s.provider.disposeCalls).toBe(1);
+  await destroyTab(s.first);
+});
+
+it('recovers a missed own settlement without accusing a live task of an external change', async () => {
+  let missed = false;
+  let completed = false;
+  const s = await setupRevisionedSession({ readNativeHistoryRevision: async () => {
+    if (!completed) return 'before';
+    if (!missed) { missed = true; return null; }
+    return 'local';
+  } });
+  s.provider.liveNativeTask = true;
+  const requested = s.h.backend.nextRequest(() => true);
+  const sending = s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'Local turn' });
+  await requested;
+  completed = true;
+  s.provider.complete();
+  await sending;
+  expect(await attemptSend(s)).toBe(true);
+  expect(missed).toBe(true);
+  expect(s.provider.requests).toHaveLength(2);
+  await destroyTab(s.first);
+});
+
+it('keeps a missed checkpoint unverified until it can prove the append or safely replace the binding', async () => {
+  let revision: string | null = 'before';
+  const s = await setupRevisionedSession({ readNativeHistoryRevision: async () => revision });
+  s.provider.liveNativeTask = true;
+  const next = s.h.backend.nextRequest(() => true);
+  const sending = s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'Own turn' });
+  await next;
+  revision = null;
+  s.provider.complete();
+  await sending;
+  await s.runtime.history.drain();
+  revision = 'unknown writer';
+  expect(await attemptSend(s)).toBe(false);
+  expect(s.provider.disposeCalls).toBe(0);
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(false);
+  expect(Notice).toHaveBeenLastCalledWith(t('chat.executionNotices.unsentFallback'));
+  s.provider.liveNativeTask = false;
+  expect(await attemptSend(s)).toBe(true);
+  expect(s.provider.disposeCalls).toBe(1);
+  expect(s.h.backend.latest.requests).toHaveLength(1);
+  await destroyTab(s.first);
+});
+
+it.each(['rewind', 'branch'] as const)('checks native history before %s and records successful mutations', async operation => {
+  const s = await setupRevisionedSession();
+  const mutate = vi.fn(() => { s.native.revision = 'edited'; });
+  Object.assign(s.provider, {
+    previewRewind: async () => ({ canRewind: true }),
+    rewind: async () => { mutate(); return { canRewind: true, sessionStrategy: 'preserve-provider-session' }; },
+    getConversationBranches: async () => ({}),
+    navigateConversationBranch: async () => { mutate(); return { status: 'committed', messages: [] }; },
+    reconcileConversationBranch: async () => ({ status: 'cancelled' }),
+  });
+  const coordinator = s.runtime.executionCoordinator;
+  const change = async () => operation === 'rewind'
+    ? (await coordinator.rewind('user', undefined, 'conversation')).canRewind
+    : (await coordinator.navigateConversationBranch({
+      userMessageId: 'user', configuration: { systemInstructions: { kind: 'main-agent', instructions: 'Instructions' } },
+    })).status === 'committed';
+  expect(await change()).toBe(true);
+  await s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+  expect(s.provider.disposeCalls).toBe(0);
+  s.continueElsewhere();
+  expect(await change()).toBe(false);
+  expect(mutate).toHaveBeenCalledTimes(1);
+  await destroyTab(s.first);
+});
+
+it.each(['task', 'lifecycle'] as const)('recognizes an async %s completion without an automatic turn and still checks the next send', async kind => {
+  const s = await setupRevisionedSession();
+  const send = (content: string) => s.first.controllers.inputController.sendMessage({ destination: 'main', content });
+  const requested = s.h.backend.nextRequest(() => true);
+  const first = send('Launch two agents');
+  await requested;
+  const agents = s.model.subagentManager;
+  if (kind === 'task') {
+    for (const id of ['one', 'two']) agents.handleTaskToolUse(id, { description: id, run_in_background: true }, null);
+  }
+  s.provider.liveNativeTask = true;
+  s.native.revision = 'launch';
+  s.provider.complete();
+  await first;
+  await s.runtime.history.drain();
+  // The provider can prove that this particular parent delta came from the task.
+  s.provider.beginNativeHistoryCheck = () => ({
+    classify: (previous, current, write) => write ? 'unknown'
+      : previous === 'launch' && current === 'first agent stopped' ? 'local' : 'external',
+    dispose: () => undefined,
+  });
+  s.native.revision = 'first agent stopped';
+  if (kind === 'task') {
+    agents.handleAsyncSubagentCompletion({
+      type: 'async_subagent_completion', providerSessionId: 'native', taskId: 'agent-1', toolUseId: 'one', status: 'cancelled',
+    });
+  } else {
+    s.provider.emitSessionEvent({ type: 'subagent_updated', subagent: {
+      id: 'one', description: 'one', mode: 'async', lifecycleSource: 'session', status: 'cancelled',
+      asyncStatus: 'cancelled', toolCalls: [], isExpanded: false,
+    } });
+  }
+  s.provider.emitSessionEvent({ type: 'background_tasks_changed' });
+  const next = s.h.backend.nextRequest(() => true);
+  const sending = send('Continue');
+  const outcome = await Promise.race([next.then(() => 'started'), sending.then(() => 'unsent')]);
+  expect(outcome).toBe('started');
+  expect(s.provider.requests).toHaveLength(2);
+  s.native.revision = 'local reply';
+  s.provider.complete();
+  await sending;
+  await s.runtime.history.drain();
+  s.continueElsewhere();
+  await send('After an outside reply');
+  expect(s.provider.requests).toHaveLength(2);
+  expect(Notice).toHaveBeenLastCalledWith(t('chat.changedOutsideWithBackgroundTask'));
+  await destroyTab(s.first);
+});
+
+async function setupTaskNotification(evidence: 'pending' | 'local') {
+  const s = await setupRevisionedSession();
+  s.provider.liveNativeTask = true;
+  s.provider.beginNativeHistoryCheck = () => ({
+    classify: (previous, current, write) => write ? 'unknown' : previous === 'before' && current === 'notification' ? evidence : 'external',
+    dispose: () => undefined,
+  });
+  s.native.revision = 'notification';
+  return s;
+}
+
+it.each(['pending', 'local'] as const)('reconciles a %s notification when the provider observes its turn', async evidence => {
+  const s = await setupTaskNotification(evidence);
+  const check = () => s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+  await check();
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(false);
+  s.provider.emitBackgroundEvent({ type: 'background_turn_started' });
+  s.native.revision = 'automatic reply';
+  s.provider.emitBackgroundEvent({ type: 'background_turn_completed', reason: 'completed' });
+  await s.h.pool.whenSettled('conversation');
+  await check();
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(false);
+  s.continueElsewhere();
+  await check();
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(true);
+  await destroyTab(s.first);
+});
+
+it('rechecks a pending notification against the earlier revision when ownership is lost', async () => {
+  const s = await setupTaskNotification('pending');
+  const check = () => s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+  await check();
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(false);
+  s.provider.beginNativeHistoryCheck = undefined;
+  await check();
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(true);
+  await destroyTab(s.first);
+});
+
+it.each(['pending', 'local'] as const)('admits a send after a %s notification before the automatic turn opens', async evidence => {
+  const s = await setupTaskNotification(evidence);
+  const requested = s.h.backend.nextRequest(() => true);
+  const sending = s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'Continue' });
+  await requested;
+  expect(s.provider.requests).toHaveLength(1);
+  s.native.revision = 'reply';
+  s.provider.complete();
+  await sending;
+  await s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(false);
+  await destroyTab(s.first);
+});
+
+it('opens the provider check before a foreground read and releases it after an automatic turn overtakes the read', async () => {
+  const native = { revision: 'before' };
+  const gate = holdableRead(native);
+  const s = await setupRevisionedSession({ readNativeHistoryRevision: gate.read });
+  s.provider.liveNativeTask = true;
+  let pending = true;
+  let checks = 0;
+  s.provider.beginNativeHistoryCheck = () => {
+    const sawCompletion = pending;
+    checks++;
+    return {
+      classify: (_, current, write) => write ? 'unknown' : sawCompletion && current === 'notification' ? 'local' : 'external',
+      dispose: () => { checks--; },
+    };
+  };
+  native.revision = 'notification';
+  const release = gate.holdNext();
+  const requested = s.h.backend.nextRequest(() => true);
+  const sending = s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'While automatic' });
+  await gate.held;
+  s.provider.emitBackgroundEvent({ type: 'background_turn_started' });
+  pending = false;
+  release.resolve();
+  const outcome = await Promise.race([requested.then(() => 'started'), sending.then(() => 'unsent')]);
+  expect(outcome).toBe('started');
+  expect(checks).toBe(0);
+  native.revision = 'both replies';
+  s.provider.emitBackgroundEvent({ type: 'background_turn_completed', reason: 'completed' });
+  s.provider.complete();
+  await sending;
+  await s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+  expect(checks).toBe(0);
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(false);
+  await destroyTab(s.first);
+});
+
+it('holds a foreground write until the preflight read finishes, even without a previous turn', async () => {
+  const gate = holdableRead({ revision: 'before' });
+  const s = await setupRevisionedSession({ readNativeHistoryRevision: gate.read });
+  const finishRead = gate.holdNext();
+  const request = s.h.backend.nextRequest(() => true);
+  const sending = s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'Local prompt' });
+  await gate.held;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const earlyRequests = s.provider.requests.length;
+  finishRead.resolve();
+  await request;
+  s.provider.complete();
+  await sending;
+  expect(earlyRequests).toBe(0);
+  await destroyTab(s.first);
+});
+
+it('can restart a stopped native host on send when it cannot report a revision until started', async () => {
+  let running = true;
+  const s = await setupRevisionedSession({ readNativeHistoryRevision: async () => running ? 'before' : null });
+  running = false;
+  const requested = s.h.backend.nextRequest(() => true);
+  const sending = s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'Restart' });
+  const outcome = await Promise.race([requested.then(() => 'started'), sending.then(() => 'unsent')]);
+  expect(outcome).toBe('started');
+  expect(s.provider.disposeCalls).toBe(1);
+  expect(s.h.backend.latest).not.toBe(s.provider);
+  running = true;
+  s.h.backend.latest.complete();
+  await sending;
+  await destroyTab(s.first);
+});
+
+it('keeps an unverified draft and retries the original baseline when a live task prevents replacement', async () => {
+  let revision: string | null = 'before';
+  const s = await setupRevisionedSession({ readNativeHistoryRevision: async () => revision });
+  s.provider.liveNativeTask = true;
+  revision = null;
+  s.first.controllers.drafts.restore('main', { content: 'Retry me' });
+  await s.first.controllers.inputController.sendMessage();
+  expect(s.provider.requests).toHaveLength(0);
+  expect(Notice).toHaveBeenLastCalledWith(t('chat.executionNotices.unsentFallback'));
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(false);
+  revision = 'before';
+  const requested = s.h.backend.nextRequest(() => true);
+  const sending = s.first.controllers.inputController.sendMessage();
+  expect((await requested).input).toEqual([{ type: 'text', text: 'Retry me' }]);
+  s.provider.complete();
+  await sending;
+  await destroyTab(s.first);
+});
+
+it('retries an unreadable revision without permanently invalidating a live task', async () => {
+  let revision: string | null = 'before';
+  const s = await setupRevisionedSession({ readNativeHistoryRevision: async () => revision });
+  s.provider.liveNativeTask = true;
+  revision = null;
+  await s.h.pool.revalidate('conversation', s.h.pool.getAttachment('conversation')!);
+  revision = 'before';
+  expect(s.runtime.executionCoordinator.blocksSessionMessage).toBe(false);
+  const request = s.h.backend.nextRequest(() => true);
+  const sending = s.first.controllers.inputController.sendMessage({ destination: 'main', content: 'Continue' });
+  await request;
+  s.provider.complete();
+  await sending;
+  await destroyTab(s.first);
+});
 
 it('leaves a check that a provider-started background turn overtakes to that turn, so a send during its live task still reaches the session', async () => {
   const native = { revision: 'before' };
@@ -811,21 +1550,17 @@ it('keeps an external change unabsorbed when a send fails before reaching the pr
   await destroyTab(second);
 });
 
-it('keeps an external change unabsorbed when the check at work start cannot read the revision', async () => {
-  const native = { revision: 'before', unreadableReads: 0 };
-  const s = await setupRevisionedSession({ readNativeHistoryRevision: async () => {
-    if (native.unreadableReads === 0) return native.revision;
-    native.unreadableReads--;
-    return null;
-  } });
+it('keeps an external change unabsorbed when the last check before handoff cannot read the revision', async () => {
+  const native = { revision: 'before', unreadable: false };
+  const s = await setupRevisionedSession({ readNativeHistoryRevision: async () => native.unreadable ? null : native.revision });
+  s.provider.liveNativeTask = true;
   s.continueElsewhere();
-  native.revision = 'after external turn';
-  // Only the read when the send starts cannot answer; a later read sees the external revision.
-  native.unreadableReads = 1;
-  s.first.controllers.drafts.restore('main', { content: 'Compare with @[Missing](claudian-session:conv-1-missing)' });
-  await s.first.controllers.inputController.sendMessage();
-  await waitFor(() => expect(s.reads.at(-1)).toBeNull());
+  native.revision = s.native.revision;
+  native.unreadable = true;
+  expect(await attemptSend(s)).toBe(false);
+  expect(s.reads).toContain(null);
   expect(s.provider.requests).toHaveLength(0);
+  native.unreadable = false;
   await s.detach();
 
   const second = await s.h.attach();
@@ -1238,7 +1973,7 @@ it('retains failed queued reference preparation as session recovery after its ta
   try { expect(h.pool.isRunning('conversation')).toBe(true); }
   finally { reference.resolve(); }
   await preparing;
-  expect(first.session.runtime.model.composer.hasRecovery).toBe(true);
+  expect(first.session.runtime.drafts.capture('main').content).toBe(original);
   expect(h.pool.isRunning('conversation')).toBe(false);
   expect(h.backend.latest.requests).toHaveLength(1);
   const second = await h.attach();
@@ -1268,7 +2003,6 @@ it('preserves raw drafts when multiple reference preparations recover after deta
   reference.resolve();
   await Promise.all([preparingFirst, preparingSecond]);
 
-  expect(first.session.runtime.model.composer.hasRecovery).toBe(true);
   const second = await h.attach();
   expect(second.controllers.drafts.capture('main').content).toBe(`${secondDraft}\n\n${firstDraft}`);
   expect(h.backend.latest.requests).toHaveLength(1);
@@ -1683,7 +2417,7 @@ describe('composer project chip', () => {
     const row = within(tab.dom.infoRowEl);
 
     choose(openChipMenu(row), projectId ? 'Ops' : t('chat.projects.noProject'));
-    expect(tab.controllers.conversationController.project).toEqual({ projectId, isDraft: true, changeable: true });
+    expect(tab.controllers.conversationController.context).toEqual({ projectId, isDraft: true, changeable: true });
     expect(row.queryByRole('button', { name: /^Project:/ })?.getAttribute('aria-label')).toBe(
       projectId ? 'Project: Ops' : undefined,
     );
@@ -1738,14 +2472,14 @@ describe('composer project chip', () => {
     expect(menus()).toHaveLength(menuCount);
     expect(() => conversationController.seedDraftProject(null)).toThrow();
     choose(staleMenu, t('chat.projects.noProject'));
-    expect(conversationController.project).toEqual({ projectId: launch.id, isDraft: true, changeable: false });
+    expect(conversationController.context).toEqual({ projectId: launch.id, isDraft: true, changeable: false });
 
     creating.reject(new Error('Disk full'));
     await sending.catch(() => undefined);
 
     choose(openChipMenu(row), t('chat.projects.noProject'));
     expect(row.queryByRole('button', { name: chipName })).toBeNull();
-    expect(conversationController.project).toEqual({ projectId: undefined, isDraft: true, changeable: true });
+    expect(conversationController.context).toEqual({ projectId: undefined, isDraft: true, changeable: true });
     await destroyTab(tab);
   });
 
@@ -1810,6 +2544,101 @@ it('leaves a branch preview when its presentation detaches from a retained model
   await destroyTab(second);
 });
 
+it('keeps an edited prompt apart from text typed while its branch fails', async () => {
+  const h = (await setup());
+  h.setNativeHistory(branchHistory());
+  const tab = await h.attach();
+  const branch = deferred<ConversationBranchResult>();
+  const navigate = vi.spyOn(tab.executionCoordinator, 'navigateConversationBranch').mockReturnValueOnce(branch.promise);
+  const { conversationController, inputController } = tab.controllers;
+  await conversationController.navigateBranch('u2');
+  tab.dom.inputEl.value = 'Edited prompt';
+  const sending = inputController.sendMessage();
+  await waitFor(() => expect(navigate).toHaveBeenCalled());
+  tab.dom.inputEl.value = 'Typed meanwhile';
+  branch.resolve({ status: 'failed', error: 'Branch refused' });
+  await sending;
+
+  expect(tab.dom.inputEl.value).toBe('Edited prompt');
+  expect(conversationController.hasBranchDraft).toBe(true);
+  conversationController.cancelBranchDraft();
+  expect(tab.dom.inputEl.value).toBe('Typed meanwhile');
+  await destroyTab(tab);
+});
+
+it('keeps an edited prompt as ordinary text when its branch fails after the tab closes', async () => {
+  const h = (await setup());
+  h.setNativeHistory(branchHistory());
+  const first = await h.attach();
+  const branch = deferred<ConversationBranchResult>();
+  const navigate = vi.spyOn(first.executionCoordinator, 'navigateConversationBranch').mockReturnValueOnce(branch.promise);
+  await first.controllers.conversationController.navigateBranch('u2');
+  first.dom.inputEl.value = 'Edited prompt';
+  const sending = first.controllers.inputController.sendMessage();
+  await waitFor(() => expect(navigate).toHaveBeenCalled());
+  await destroyTab(first);
+  branch.resolve({ status: 'failed', error: 'Branch refused' });
+  await sending;
+
+  const second = await h.attach();
+  expect(second.dom.messagesEl.textContent).toContain('Second answer');
+  second.controllers.conversationController.cancelBranchDraft();
+  expect(second.dom.inputEl.value).toBe('Edited prompt');
+  await destroyTab(second);
+});
+
+it.each([false, true])('keeps an edited prompt an edit when its reference is missing (typed meanwhile: %s)', async typesMeanwhile => {
+  const h = (await setup());
+  h.setNativeHistory(branchHistory());
+  const tab = await h.attach();
+  const { conversationController, inputController } = tab.controllers;
+  await conversationController.navigateBranch('u2');
+  const edited = '@[Gone](claudian-session:conv-9-gone) edited';
+  tab.dom.inputEl.value = edited;
+  const sending = inputController.sendMessage();
+  if (typesMeanwhile) tab.dom.inputEl.value = 'Typed meanwhile';
+  await sending;
+
+  expect(tab.dom.inputEl.value).toBe(edited);
+  expect(conversationController.hasBranchDraft).toBe(true);
+  conversationController.cancelBranchDraft();
+  expect(tab.dom.inputEl.value).toBe(typesMeanwhile ? 'Typed meanwhile' : '');
+  await destroyTab(tab);
+});
+
+it('refuses a restored draft until the reopened conversation has loaded its history', async () => {
+  const h = (await setup());
+  h.setNativeHistory(branchHistory());
+  const first = await h.attach();
+  first.dom.inputEl.value = 'Follow-up';
+  const { runtime } = first.session;
+  await destroyTab(first);
+  await waitFor(() => expect(runtime.peekModel).toBeNull());
+
+  const rename = vi.spyOn(h.plugin, 'renameConversation');
+  const history = deferred<void>();
+  const load = h.plugin.getConversationById;
+  h.plugin.getConversationById = async id => { await history.promise; return load(id); };
+  const second = await h.attach({ hydrate: false });
+  const hydrating = runtime.model.hydrate();
+  expect(second.dom.inputEl.value).toBe('Follow-up');
+  const early = second.controllers.inputController.sendMessage();
+  await Promise.race([early, waitFor(() => expect(h.backend.latest?.requests).toHaveLength(1))]);
+  expect(second.dom.inputEl.value).toBe('Follow-up');
+  expect(h.backend.sessions.flatMap(session => session.requests)).toHaveLength(0);
+
+  history.resolve();
+  await hydrating;
+  const sending = second.controllers.inputController.sendMessage();
+  await waitFor(() => expect(h.backend.latest?.requests).toHaveLength(1));
+  h.backend.latest.complete();
+  await sending;
+  expect(second.state.messages.filter(message => message.role === 'user').map(message => message.content))
+    .toEqual(['First prompt', 'Second prompt', 'Follow-up']);
+  expect(rename).not.toHaveBeenCalled();
+  await destroyTab(second);
+});
+
 it('retains a detached model until its uncertain branch navigation is reconciled', async () => {
   const h = (await setup());
   h.setNativeHistory(branchHistory());
@@ -1842,7 +2671,7 @@ it('holds mailbox delivery behind a branch preview and wakes when the full trans
   expect(tab.controllers.conversationController.hasBranchDraft).toBe(true);
   expect(tab.dom.messagesEl.textContent).not.toContain('Second answer');
   const runtime = tab.session.runtime;
-  expect(await runtime.mailbox!.deliver({ message: { from: 'Sender', sessionId: 'sender', text: 'New incoming task' }, signal: new AbortController().signal })).toBe('queued');
+  expect(await runtime.mailbox!.deliver({ message: sessionMail({ from: 'Sender', sessionId: 'sender', text: 'New incoming task' }), signal: new AbortController().signal })).toBe('queued');
   expect(h.backend.sessions.flatMap(session => session.requests)).toHaveLength(0);
   expect(tab.controllers.drafts.capture('main').content).toBe('Second prompt');
   tab.controllers.conversationController.cancelBranchDraft();
@@ -1902,14 +2731,11 @@ it('copies the parent session selections into a new side chat after another sess
     { id: 'parent-user', role: 'user', content: 'Parent task', timestamp: testDate().getTime() },
     { id: 'parent-answer', role: 'assistant', content: 'Parent answer', assistantMessageId: 'checkpoint', timestamp: testDate().getTime() },
   ];
-  await updateSessionProviderSettings(runtime, h.plugin, settings => {
-    settings.permissionMode = 'manual'; settings.serviceTier = 'fast';
-  });
+  await updateSessionProviderSettings(runtime, h.plugin, { selectedPermissionMode: 'manual', selectedServiceTier: 'fast' });
   await updateSessionReasoning(runtime, h.plugin, 'low');
+  h.mentionable.set('other-conversation', { ...h.plugin.getConversationMetadata('conversation')!, id: 'other-conversation' });
   const other = h.pool.ensure({ conversationId: 'other-conversation', providerId: 'claude', draftModel: null });
-  await updateSessionProviderSettings(other, h.plugin, settings => {
-    settings.permissionMode = 'yolo'; settings.serviceTier = 'default';
-  });
+  await updateSessionProviderSettings(other, h.plugin, { selectedPermissionMode: 'yolo', selectedServiceTier: 'default' });
   await updateSessionReasoning(other, h.plugin, 'high');
   expect(getSessionSettingsSnapshot(runtime, h.plugin)).toMatchObject({
     permissionMode: 'manual', reasoning: 'low', serviceTier: 'fast',
@@ -1924,9 +2750,7 @@ it('copies the parent session selections into a new side chat after another sess
   expect(getChatSettingsSnapshot(h.plugin.settings, 'claude', 'claude-sonnet-4-5')).toMatchObject({
     permissionMode: 'yolo', reasoning: 'high', serviceTier: 'default',
   });
-  await updateSessionProviderSettings(runtime, h.plugin, settings => {
-    settings.permissionMode = 'normal'; settings.serviceTier = 'default';
-  });
+  await updateSessionProviderSettings(runtime, h.plugin, { selectedPermissionMode: 'normal', selectedServiceTier: 'default' });
   await updateSessionReasoning(runtime, h.plugin, 'high');
   const followUp = tab.controllers.sideChatController.submitToSide('Continue the child', []);
   await waitFor(() => expect(h.backend.latest.requests).toHaveLength(2));

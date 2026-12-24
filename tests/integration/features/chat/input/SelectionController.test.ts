@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { EditorState } from '@codemirror/state';
+import { type EditorSelection, EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { installBrowserHighlights } from '@test/helpers/BrowserHighlights';
 import { createPopoutDocument } from '@test/helpers/dom/popoutDocument';
@@ -34,11 +34,12 @@ describe('SelectionController', () => {
   let focusScopeEl: HTMLElement;
   let editor: ReturnType<typeof createObsidianEditor>;
   let editorView: EditorView;
+  let highlights: ReturnType<typeof installBrowserHighlights>;
 
   beforeEach(() => {
     vi.useFakeTimers();
+    highlights = installBrowserHighlights();
     vi.spyOn(highlighting, 'showSelectionHighlight');
-    vi.spyOn(highlighting, 'hideSelectionHighlight');
     trayEl = document.body.createDiv();
     contextTray = new ComposerContextTray(trayEl);
     vi.spyOn(contextTray, 'setItems');
@@ -65,6 +66,7 @@ describe('SelectionController', () => {
     editorView.destroy();
     document.body.replaceChildren();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -81,13 +83,64 @@ describe('SelectionController', () => {
       startLine: 1,
     });
     expect(contextTray.setItems).toHaveBeenLastCalledWith('editor-selection', [
-      expect.objectContaining({ label: '1 line selected' }),
+      expect.objectContaining({ label: 'test', detail: '1' }),
     ]);
-    expect(within(trayEl).getByRole('button', { name: 'Remove 1 line selected' })).toBeDefined();
+    expect(within(trayEl).getByRole('button', { name: 'Remove test 1, 1 line' })).toBeDefined();
 
     controller.showHighlight();
-    expect(editorView.dom.querySelector('.claudian-selection-highlight')?.textContent).toBe('selected text');
+    vi.advanceTimersToNextFrame();
+    expect(highlights.get('claudian-selection')!.ranges.map(String)).toEqual(['selected text']);
     expect(highlighting.showSelectionHighlight).toHaveBeenCalledWith(editorView, 0, 13);
+  });
+
+  it('previews the selected text on hover and returns to it in its note on click', async () => {
+    const view = app.workspace.getActiveViewOfType(MarkdownView)!;
+    document.body.append(view.containerEl);
+    view.containerEl.append(editorView.dom);
+    const leaf = Object.assign(new WorkspaceLeaf(), { view });
+    app.workspace.iterateAllLeaves = callback => { callback(leaf); };
+    startPolling(controller);
+    vi.advanceTimersByTime(250);
+    const chip = within(trayEl).getByRole('button', { name: 'test 1, 1 line' });
+
+    fireEvent.mouseEnter(chip);
+    fireEvent.mouseMove(chip);
+    vi.advanceTimersByTime(1000);
+    const preview = within(document.body).getByRole('tooltip');
+    expect(Array.from(preview.querySelectorAll('span'), part => part.textContent)).toEqual(['notes/test.md', '1', 'Click to open']);
+    expect(preview.textContent).toContain('selected text');
+    expect(chip.getAttribute('aria-describedby')).toBe(preview.id);
+
+    const scrollTo = vi.spyOn(EditorView, 'scrollIntoView');
+    // The agent can edit the note above the selection while the user is in the composer.
+    inputEl.focus();
+    editorView.dispatch({ changes: { from: 0, insert: 'New heading\n' } });
+    fireEvent.click(chip);
+    await vi.waitFor(() => expect(app.workspace.setActiveLeaf).toHaveBeenCalledWith(leaf, { focus: true }));
+    expect(app.workspace.revealLeaf).toHaveBeenCalledWith(leaf);
+    const { from, to } = scrollTo.mock.calls[0][0] as EditorSelection['main'];
+    expect(editorView.state.sliceDoc(from, to)).toBe('selected text');
+    expect(editorView.hasFocus).toBe(true);
+    expect(within(document.body).queryByRole('tooltip')).toBeNull();
+    expect(controller.getContext()).toMatchObject({ selectedText: 'selected text' });
+  });
+
+  it.each(['closed', 'reused for another note', 'renamed'] as const)('opens only an existing note when the editor that held the selection was %s', async change => {
+    const view = app.workspace.getActiveViewOfType(MarkdownView)!;
+    document.body.append(view.containerEl);
+    view.containerEl.append(editorView.dom);
+    app.workspace.iterateAllLeaves = callback => { callback(Object.assign(new WorkspaceLeaf(), { view })); };
+    const note = Object.assign(new TFile(), { path: 'notes/test.md', basename: 'test' });
+    vi.spyOn(app.vault, 'getAbstractFileByPath').mockImplementation(path => change !== 'renamed' && path === note.path ? note : null);
+    startPolling(controller);
+    vi.advanceTimersByTime(250);
+    if (change === 'closed') editorView.dom.remove();
+    else view.file = Object.assign(new TFile(), { path: 'notes/other.md' });
+    fireEvent.click(within(trayEl).getByRole('button', { name: 'test 1, 1 line' }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(app.workspace.setActiveLeaf).not.toHaveBeenCalled();
+    // Opening a path that no longer exists would create an empty note.
+    expect(vi.mocked(app.workspace.openLinkText).mock.calls).toEqual(change === 'renamed' ? [] : [['notes/test.md', '', 'tab']]);
   });
 
   it('rereads the editor selection only after its document or selection changes', () => {
@@ -103,7 +156,7 @@ describe('SelectionController', () => {
     vi.advanceTimersByTime(250);
     expect(controller.getContext()).toEqual(expect.objectContaining({ selectedText: 'changed\ntext!', lineCount: 2 }));
     expect(contextTray.setItems).toHaveBeenLastCalledWith('editor-selection', [
-      expect.objectContaining({ label: '2 lines selected' }),
+      expect.objectContaining({ label: 'test', detail: '1–2' }),
     ]);
 
     editorView.dispatch({ selection: { anchor: 13, head: 0 } });
@@ -122,26 +175,39 @@ describe('SelectionController', () => {
     file.path = 'notes/renamed.md';
     vi.advanceTimersByTime(250);
     expect(controller.getContext()).toEqual(expect.objectContaining({ notePath: 'notes/renamed.md' }));
+
+    // A backwards selection ending at the next line's start includes the newline.
+    editorView.dispatch({ changes: { from: 0, insert: 'title\n' }, selection: { anchor: 14, head: 6 } });
+    vi.advanceTimersByTime(250);
+    expect(controller.getContext()).toMatchObject({ selectedText: 'CHANGED\n', startLine: 2, lineCount: 2 });
   });
 
-  it('clears selection immediately when deselected without input handoff intent', () => {
+  it('clears a deselected range and skips text reads while the cursor is idle', () => {
+    const getSelection = vi.spyOn(editor, 'getSelection');
     startPolling(controller);
     vi.advanceTimersByTime(250);
 
+    expect(controller.getContext()?.selectedText).toBe('selected text');
+    controller.showHighlight();
+    vi.advanceTimersToNextFrame();
+    expect(highlights.has('claudian-selection')).toBe(true);
+    getSelection.mockClear();
     editorView.dispatch({ selection: { anchor: 0 } });
     (document.activeElement as HTMLElement)?.blur();
     vi.advanceTimersByTime(250);
 
     expect(controller.getContext()).toBeNull();
     expect(contextTray.clearItems).toHaveBeenCalledWith('editor-selection');
-    expect(highlighting.hideSelectionHighlight).toHaveBeenCalledWith(editorView);
+    expect(highlights.has('claudian-selection')).toBe(false);
+    vi.advanceTimersByTime(250 * 8);
+    expect(getSelection).not.toHaveBeenCalled();
   });
 
   it('clears a sticky selection from the tray remove action', () => {
     startPolling(controller);
     vi.advanceTimersByTime(250);
 
-    fireEvent.click(within(trayEl).getByRole('button', { name: 'Remove 1 line selected' }));
+    fireEvent.click(within(trayEl).getByRole('button', { name: 'Remove test 1, 1 line' }));
 
     expect(controller.getContext()).toBeNull();
     expect(contextTray.clearItems).toHaveBeenCalledWith('editor-selection');
@@ -303,14 +369,31 @@ describe('SelectionController', () => {
 
     controller.showHighlight();
 
-    expect(highlighting.showSelectionHighlight).toHaveBeenCalledWith(editorView, 0, 13);
-    expect(highlighting.hideSelectionHighlight).not.toHaveBeenCalled();
+    vi.advanceTimersToNextFrame();
+    expect(highlights.get('claudian-selection')?.ranges.map(String)).toEqual(['selected text']);
+  });
+
+  it('drops the highlight of the previous range when the user selects other text in the note', () => {
+    startPolling(controller);
+    vi.advanceTimersByTime(250);
+    controller.showHighlight();
+    vi.advanceTimersToNextFrame();
+    expect(highlights.get('claudian-selection')?.ranges.map(String)).toEqual(['selected text']);
+
+    editorView.focus();
+    editorView.dispatch({ selection: { anchor: 0, head: 8 } });
+    vi.advanceTimersByTime(250);
+    expect(controller.getContext()?.selectedText).toBe('selected');
+    expect(highlights.has('claudian-selection')).toBe(false);
   });
 
   it('clears selection when focus leaves markdown and the chat sidebar is not focused', () => {
     startPolling(controller);
     vi.advanceTimersByTime(250);
     expect(controller.getContext()).not.toBeNull();
+    controller.showHighlight();
+    vi.advanceTimersToNextFrame();
+    expect(highlights.has('claudian-selection')).toBe(true);
 
     vi.mocked(app.workspace.getActiveViewOfType).mockReturnValue(null);
     (document.activeElement as HTMLElement)?.blur();
@@ -318,7 +401,7 @@ describe('SelectionController', () => {
 
     expect(controller.getContext()).toBeNull();
     expect(contextTray.clearItems).toHaveBeenCalledWith('editor-selection');
-    expect(highlighting.hideSelectionHighlight).toHaveBeenCalledWith(editorView);
+    expect(highlights.has('claudian-selection')).toBe(false);
   });
 
   it('preserves selection when input focus arrives after a slow editor blur handoff', () => {
@@ -337,12 +420,37 @@ describe('SelectionController', () => {
     vi.advanceTimersByTime(250);
 
     expect(controller.getContext()).not.toBeNull();
-    expect(highlighting.hideSelectionHighlight).not.toHaveBeenCalled();
+    expect(highlights.get('claudian-selection')?.ranges.map(String)).toEqual(['selected text']);
+  });
+
+  it('keeps the highlight of the focused chat when another chat releases the same selection', () => {
+    const otherSidebar = document.body.createDiv();
+    const otherInput = otherSidebar.createEl('textarea', { attr: { 'aria-label': 'Other message' } });
+    const otherTray = new ComposerContextTray(otherSidebar.createDiv());
+    const other = new SelectionController(app, otherTray, otherInput, otherSidebar);
+    onTestFinished(() => { other.stop(); otherTray.destroy(); });
+    controller.start();
+    other.start();
+    controller.poll();
+    other.poll();
+    expect(other.getContext()?.selectedText).toBe('selected text');
+
+    inputEl.focus();
+    vi.mocked(app.workspace.getActiveViewOfType).mockReturnValue(null);
+    controller.poll();
+    other.poll();
+    vi.advanceTimersToNextFrame();
+    expect(other.getContext()).toBeNull();
+    expect(controller.getContext()?.selectedText).toBe('selected text');
+    expect(highlights.get('claudian-selection')?.ranges.map(String)).toEqual(['selected text']);
   });
 
   it('clears selection after handoff grace expires when input never receives focus', () => {
     startPolling(controller);
     vi.advanceTimersByTime(250);
+    controller.showHighlight();
+    vi.advanceTimersToNextFrame();
+    expect(highlights.has('claudian-selection')).toBe(true);
 
     fireEvent.pointerDown(inputEl);
     editorView.dispatch({ selection: { anchor: 0 } });
@@ -353,7 +461,7 @@ describe('SelectionController', () => {
 
     vi.advanceTimersByTime(750);
     expect(controller.getContext()).toBeNull();
-    expect(highlighting.hideSelectionHighlight).toHaveBeenCalledWith(editorView);
+    expect(highlights.has('claudian-selection')).toBe(false);
   });
 
 });
@@ -409,17 +517,41 @@ describe('SelectionController preview ranges', () => {
       notePath: 'notes/reading.md', mode: 'selection',
       selectedText: '  reading selection\nsecond line  ', lineCount: 2,
     });
-    expect(within(trayEl).getByRole('button', { name: 'Remove 2 lines selected' })).toBeDefined();
+    expect(within(trayEl).getByRole('button', { name: 'Remove reading, 2 lines' })).toBeDefined();
   });
 
-  it('prefers native selection until its range changes, then highlights the captured range', () => {
+  it('returns to a preview selection and centres its text inside a long element', async () => {
+    const leaf = Object.assign(new WorkspaceLeaf(), { view });
+    app.workspace.iterateAllLeaves = callback => { callback(leaf); };
+    Object.assign(view.containerEl.style, { overflowX: 'auto', overflowY: 'auto' });
+    vi.spyOn(view.containerEl, 'scrollWidth', 'get').mockReturnValue(3000);
+    vi.spyOn(view.containerEl, 'clientWidth', 'get').mockReturnValue(300);
+    vi.spyOn(view.containerEl, 'scrollHeight', 'get').mockReturnValue(4000);
+    vi.spyOn(view.containerEl, 'clientHeight', 'get').mockReturnValue(200);
+    vi.spyOn(view.containerEl, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 100, 300, 200));
+    vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue([new DOMRect(2100, 1790, 80, 20)] as unknown as DOMRectList);
+    select(source, 2, 9);
+    document.getSelection()!.removeAllRanges();
+    input.focus();
+    fireEvent.click(within(trayEl).getByRole('button', { name: 'reading, 1 line' }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(app.workspace.setActiveLeaf).toHaveBeenCalledWith(leaf, { focus: true });
+    expect(document.getSelection()!.toString()).toBe('reading');
+    // The text's vertical middle (1800) and its start (2100) land on the pane's middle (200 down, 150 across).
+    expect(view.containerEl.scrollTop).toBe(1600);
+    expect(view.containerEl.scrollLeft).toBe(1950);
+  });
+
+  it('highlights the captured range, whatever the native selection becomes', () => {
     select(source, 2, 19);
     controller.showHighlight();
-    expect(highlights.size).toBe(0);
     document.getSelection()!.setBaseAndExtent(source, 20, source, 31);
     controller.showHighlight();
     expect(highlights.get('claudian-selection')!.ranges[0].toString()).toBe('reading selection');
-    expect(document.body.classList.contains('claudian-selection-highlight-active')).toBe(true);
+
+    const registered = highlights.get('claudian-selection');
+    input.focus();
+    expect(highlights.get('claudian-selection')).toBe(registered);
   });
 
   it.each(['input', 'sidebar'])('preserves the preview selection and highlight while %s has focus', target => {
@@ -446,10 +578,6 @@ describe('SelectionController preview ranges', () => {
     popout.getSelection()!.setBaseAndExtent(source, 2, source, 19);
     controller.poll();
     expect(controller.getContext()?.selectedText).toBe('reading selection');
-    // The pop-out still shows its own native selection, so no stand-in highlight is drawn.
-    controller.showHighlight();
-    expect(popoutHighlights.size).toBe(0);
-    expect(highlights.size).toBe(0);
 
     fireEvent.pointerDown(composerInput);
     popout.getSelection()!.removeAllRanges();
@@ -474,7 +602,19 @@ describe('SelectionController preview ranges', () => {
     expect(controller.getContext()).toBeNull();
     expect(within(trayEl).queryByRole('button')).toBeNull();
     expect(highlights.has('claudian-selection')).toBe(false);
-    expect(document.body.classList.contains('claudian-selection-highlight-active')).toBe(false);
+  });
+
+  it('only clones preview ranges when capturing a new selection', () => {
+    const clone = vi.spyOn(Range.prototype, 'cloneRange');
+    select(source, 2, 19);
+    expect(clone).toHaveBeenCalledTimes(1);
+    controller.poll();
+    controller.poll();
+    expect(clone).toHaveBeenCalledTimes(1);
+
+    select(source, 20, 31);
+    expect(clone).toHaveBeenCalledTimes(2);
+    expect(controller.getContext()?.selectedText).toBe('second line');
   });
 
   it('refreshes the saved range when the same text is reselected elsewhere', () => {
@@ -521,7 +661,7 @@ describe('SelectionController preview ranges', () => {
         notePath: 'notes/reading.md', mode: 'selection', selectedText: 'reading selection', lineCount: 1,
       });
       expect(highlights.get('claudian-selection')!.ranges[0].toString()).toBe('reading selection');
-      expect(cm.dom.querySelector('.claudian-selection-highlight')).toBeNull();
+      expect(highlights.get('claudian-selection')!.ranges).toHaveLength(1);
     } finally { cm.destroy(); }
   });
 

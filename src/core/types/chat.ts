@@ -1,4 +1,4 @@
-import type { ProviderSelectionSnapshot, ProviderSessionReference } from '../execution/ProviderExecutionRequest';
+import type { ProviderProfileReference, ProviderSelectionSnapshot, ProviderSessionReference } from '../execution/ProviderExecutionRequest';
 import type { ImageAttachment } from './ImageAttachment';
 import type { ProviderId } from './provider';
 import type { SubagentMode, ToolCallInfo, ToolProviderPayload, ToolResultDetails } from './tools';
@@ -16,7 +16,7 @@ export type ConversationOriginKind = 'fork' | 'session-tool';
 
 /**
  * The conversation that started this one, written once at creation: a fork records its source, and a session
- * created by `claudian_send_message` records its caller. Absent for sessions the user starts.
+ * created by a session tool records its caller. Absent for sessions the user starts.
  */
 export interface ConversationOrigin {
   readonly kind: ConversationOriginKind;
@@ -32,6 +32,7 @@ export interface ExecutionInputLinkedContentSnapshot {
 
 export interface ExecutionInputContextSnapshot {
   selections?: readonly ProviderSelectionSnapshot[];
+  profileReferences?: readonly ProviderProfileReference[];
   sessionReferences?: readonly ProviderSessionReference[];
   linkedContent?: ExecutionInputLinkedContentSnapshot;
 }
@@ -98,7 +99,8 @@ export interface ChatMessage {
   responseContinuationOf?: string;
   /**
    * Native turn this message belongs to: the provider's turn ID in history, the event
-   * scope's turn in live output. Opaque, compared only for equality. A turn may display
+   * scope's turn in live output. Its value is opaque, compared only for equality; its presence on
+   * a reply shows that the turn ran, which keeps its prompt rewindable. A turn may display
    * as several messages (notifications, compaction); a user message still bounds it.
    */
   turnId?: string;
@@ -154,8 +156,17 @@ export function settleInterruptedTurn(
   });
 }
 
+/** Per-conversation choices. Missing values follow current defaults until the next turn uses them. */
+export interface ConversationSelections {
+  /** Only the current model's effort. Absent for models without a reasoning control. */
+  selectedReasoning?: string;
+  selectedPermissionMode?: string;
+  /** Raw preference, before a model restricts the available tiers. */
+  selectedServiceTier?: string;
+}
+
 /** Local ids are always allocated by the repository. Native ids arrive through the execution binding. */
-export interface ConversationCreateInput {
+export interface ConversationCreateInput extends Readonly<ConversationSelections> {
   /** Synchronous reservation before the new id becomes visible, even to in-memory readers. */
   readonly onIdAllocated?: (id: string) => void;
   readonly providerId?: ProviderId;
@@ -163,11 +174,12 @@ export interface ConversationCreateInput {
   readonly linkedContentPath?: string;
   /** Kept only when it names a live project at creation. */
   readonly projectId?: string;
+  readonly profileId?: string;
   readonly origin?: ConversationOrigin;
 }
 
 /** Persisted conversation with messages and session state. */
-export interface Conversation {
+export interface Conversation extends ConversationSelections {
   id: string;
   providerId: ProviderId;
   title: string;
@@ -185,6 +197,7 @@ export interface Conversation {
   readonly linkedContentPath?: string;
   /** Raw project membership; resolve it through `ProjectReader.get` before use. */
   readonly projectId?: string;
+  readonly profileId?: string;
   /** Creation-only lineage; the named conversation may since have been deleted. */
   readonly origin?: ConversationOrigin;
   /** Whether the session is pinned in the dual-pane session manager. */
@@ -203,13 +216,16 @@ export interface Conversation {
 export type ConversationMetadataSnapshot = Omit<Conversation, 'messages'>;
 
 /** Detached metadata for controls that do not need transcript or native session state. */
-export type ConversationSummary = Readonly<Pick<Conversation, 'id' | 'providerId' | 'title' | 'selectedModel' | 'isPinned' | 'isArchived' | 'projectId'> & {
+export type ConversationSummary = Readonly<ConversationSelections & Pick<Conversation, 'id' | 'providerId' | 'title' | 'selectedModel' | 'isPinned' | 'isArchived' | 'profileId' | 'projectId'> & {
   usage?: Readonly<Pick<UsageInfo, 'model'>>;
 }>;
 
+/** What a session lookup may match on. */
+export type ConversationMatchFields = Readonly<Pick<Conversation, 'id' | 'origin' | 'isArchived'>>;
+
 export type ConversationMutablePatch = Partial<Omit<
   Conversation,
-  'id' | 'providerId' | 'createdAt' | 'linkedContentPath' | 'projectId' | 'origin' | 'isPinned' | 'isArchived'
+  'id' | 'providerId' | 'createdAt' | 'linkedContentPath' | 'profileId' | 'projectId' | 'origin' | 'isPinned' | 'isArchived'
 >>;
 
 /**
@@ -242,6 +258,7 @@ export interface ConversationMeta {
   linkedContentPath?: string;
   /** Raw project membership; resolve it through `ProjectReader.get` before use. */
   projectId?: string;
+  profileId?: string;
   /** Creation-only lineage; the named conversation may since have been deleted. */
   origin?: ConversationOrigin;
   /** Whether the session is pinned in the dual-pane session manager. */
@@ -260,7 +277,7 @@ export interface ConversationMeta {
  * Session metadata overlay for provider-native storage.
  * The provider handles message storage; this stores UI-only state.
  */
-export interface SessionMetadata {
+export interface SessionMetadata extends ConversationSelections {
   id: string;
   providerId?: ProviderId;
   title: string;
@@ -277,6 +294,7 @@ export interface SessionMetadata {
   modelRecoverySource?: ConversationModelRecoverySource;
   linkedContentPath?: string;
   projectId?: string;
+  profileId?: string;
   origin?: ConversationOrigin;
   isPinned?: boolean;
   isArchived?: boolean;

@@ -7,25 +7,25 @@ import {
   isSideChatCommandSupported,
 } from '@/core/commands/builtInCommands';
 import type { ProviderExecutionContext, ProviderExecutionEvent } from '@/core/execution';
+import { formatMessagePrompt, type MailboxMessage } from '@/core/messaging/sessionMessageEnvelope';
 import type { BrowserSelectionContext } from '@/core/prompt/browserContext';
 import type { CanvasSelectionContext } from '@/core/prompt/canvasContext';
 import type { EditorSelectionContext } from '@/core/prompt/editorContext';
+import type { ChatSettings } from '@/core/providers/ChatSettings';
 import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import type { ProviderCapabilities, ProviderId, TitleGenerationService } from '@/core/providers/types';
-import { encodeSessionMessage, type MailboxMessage } from '@/core/session-tools/sessionMessageEnvelope';
 import type { AskUserAnswers, ChatMessage, ToolCallInfo } from '@/core/types';
 import type { ChatSessionHost } from '@/features/chat/ChatSessionHost';
-import type { ChatSettings } from '@/features/chat/ChatSettings';
+import type { ComposerDestination, ComposerDraft, ComposerDraftController } from '@/features/chat/composer/ComposerDraftController';
 import { type ComposerKeyIntent, composerSteerShortcut } from '@/features/chat/composer/ComposerKeyIntent';
-import { findComposerSessionMentions } from '@/features/chat/composer/composerSessionMentions';
-import { resolveSessionMentions } from '@/features/chat/composer/resolveSessionMentions';
-import type { SessionComposerPort } from '@/features/chat/composer/SessionComposer';
+import { findComposerMentions } from '@/features/chat/composer/composerMentions';
+import { resolveComposerMentions } from '@/features/chat/composer/resolveComposerMentions';
 import type { ConversationController } from '@/features/chat/conversation/ConversationController';
 import { FirstTurnAdmission } from '@/features/chat/conversation/FirstTurnAdmission';
 import type { ChatExecutionCoordinator } from '@/features/chat/execution/ChatExecutionCoordinator';
 import type { BuiltInCommandController } from '@/features/chat/input/BuiltInCommandController';
 import type { ComposerSelections } from '@/features/chat/input/ComposerSelections';
-import { type MainTurn, MainTurnExecution, type SessionMessageUnsentReason } from '@/features/chat/input/MainTurnExecution';
+import { type MainTurn, MainTurnExecution, SessionMessageDeferredError, type UnsentMessageDisposition } from '@/features/chat/input/MainTurnExecution';
 import { SubmissionPreparations } from '@/features/chat/input/SubmissionPreparations';
 import { deliverAsyncQuestion } from '@/features/chat/interactions/asyncQuestionDelivery';
 import type { SessionInteractions } from '@/features/chat/interactions/SessionInteractions';
@@ -61,7 +61,7 @@ export interface InputControllerDeps {
   streamController: StreamController;
   selections: Pick<ComposerSelections, 'capture'>;
   conversationController: ConversationController;
-  drafts: SessionComposerPort;
+  drafts: ComposerDraftController;
   /** The tab's inline prompt surface, shared with its provider interaction port. */
   inlinePrompts: SessionInteractions;
   getInputEl: () => ComposerInputElement | null;
@@ -75,6 +75,8 @@ export interface InputControllerDeps {
   getTabProviderId: () => ProviderId | null;
   /** Returns true if ready. */
   ensureExecutionInitialized: () => Promise<boolean>;
+  /** Whether the shown conversation's transcript has loaded; a send needs it to continue the conversation. */
+  hydrationState: () => 'idle' | 'loading' | 'ready' | 'failed';
   /** The shown history is being checked, or reloaded after a change outside Claudian. */
   historyRefresh: () => 'checking' | 'reloading' | null;
   builtInCommands: Pick<BuiltInCommandController, 'execute'>;
@@ -239,30 +241,40 @@ export class InputController {
    * block it: dispatch loads the history first, which also retries a failed reload.
    */
   get canStartSessionMessage(): boolean {
-    return this.deps.canStartTurn() && !this.turns.isActive && !this.queue.message && this.deps.historyRefresh() !== 'checking'
-      && !this.preparations.pendingMainAdmission && !this.isPreparingMainTurn
-      && !this.deps.conversationController.hasBranchDraft;
+    return this.deps.canStartTurn() && !this.turns.isActive && this.deps.historyRefresh() !== 'checking'
+      && !this.hasCompetingInput;
+  }
+
+  /** User input can take priority even after the mailbox has reserved the active turn. */
+  private get hasCompetingInput(): boolean {
+    return !!this.queue.message || !!this.preparations.pendingMainAdmission || this.hasUnsettledMainWork
+      || this.deps.conversationController.hasBranchDraft;
   }
 
   async sendSessionMessage(message: MailboxMessage, options: {
     assertBeforeHandoff(): void;
-    onUnsent(reason: SessionMessageUnsentReason): void;
+    onUnsent(disposition: UnsentMessageDisposition): void;
   }): Promise<void> {
     if (!this.canStartSessionMessage) {
       options.onUnsent('deferred');
       return;
     }
     if (this.deps.getTabProviderId() === null) {
-      options.onUnsent('failed');
+      options.onUnsent('discarded');
       return;
     }
     await this.turns.run(signal => this.execution.run({
-      origin: 'session-message',
+      origin: 'mailbox',
+      ...(message.sender.kind === 'session' ? { sender: message.sender.session } : {}),
       displayContent: message.text,
-      request: { text: encodeSessionMessage(message), images: [], editorSelection: null, browserSelection: null, canvasSelection: null },
+      request: { text: formatMessagePrompt(message), images: [], editorSelection: null, browserSelection: null, canvasSelection: null },
       images: [],
       composerDraft: 'none',
-      ...options,
+      onUnsent: disposition => options.onUnsent(disposition),
+      assertBeforeHandoff: () => {
+        if (this.hasCompetingInput) throw new SessionMessageDeferredError('The recipient has pending user input');
+        options.assertBeforeHandoff();
+      },
     }, signal));
   }
 
@@ -271,7 +283,7 @@ export class InputController {
     // A turn waiting on the user's answer is not steered by another session; the message waits its turn.
     if (!this.steering.canSteer || this.deps.inlinePrompts.pendingCount > 0) return 'not-sent';
     const request: ChatTurnRequest = {
-      text: encodeSessionMessage(message), images: [], editorSelection: null, browserSelection: null, canvasSelection: null,
+      text: formatMessagePrompt(message), images: [], editorSelection: null, browserSelection: null, canvasSelection: null,
     };
     return this.steering.steerMessage(createQueuedMessage(message.text, request), 'drop', () => undefined, signal);
   }
@@ -408,6 +420,13 @@ export class InputController {
       return 'handled';
     }
 
+    // The draft stays for the user to send again; it can be restored before the transcript is.
+    const hydrationState = this.deps.hydrationState();
+    if (destination === 'main' && hydrationState !== 'ready') {
+      new Notice(t(hydrationState === 'failed' ? 'chat.sessions.loadFailed' : 'chat.sessions.loading'));
+      return 'rejected';
+    }
+
     // Reserve busy-main admission order before any hydration can yield.
     const previousMainAdmission = this.preparations.pendingMainAdmission;
     if (destination === 'main' && previousMainAdmission && !skipPreparationBarrier) {
@@ -428,11 +447,11 @@ export class InputController {
         await previousMainAdmission;
         options?.assertBeforeHandoff?.();
         if (controller.signal.aborted || state.currentConversationId !== conversationId || !this.deps.canStartTurn()) {
-          this.deps.drafts.restore('main', original, { merge: true });
+          this.#returnUnsent('main', original);
           return;
         }
         const result = await this.#dispatchMessage(capturedOptions, true, releaseAdmission);
-        if (result === 'rejected') this.deps.drafts.restore('main', original, { merge: true });
+        if (result === 'rejected') this.#returnUnsent('main', original);
         queued = result === 'queued';
       })();
       try {
@@ -443,10 +462,10 @@ export class InputController {
       return queued ? 'queued' : 'handled';
     }
 
-    const hasSessionMentions = !options?.turnRequestOverride && findComposerSessionMentions(content).length > 0;
-    if (destination === 'side' && (sideChat || hasSessionMentions)) {
+    const hasMentions = !options?.turnRequestOverride && findComposerMentions(content).length > 0;
+    if (destination === 'side' && (sideChat || hasMentions)) {
       // An immediate side submission settles deferred main review; reference preparation does not.
-      if (!hasSessionMentions) this.execution.reportDeferredReview();
+      if (!hasMentions) this.execution.reportDeferredReview();
       const mainOnly = detectMainOnlyBuiltInCommand(content, this.#getActiveProviderId());
       if (mainOnly) {
         new Notice(t('chat.sideChat.mainOnlyCommand', { command: mainOnly.name }));
@@ -454,7 +473,7 @@ export class InputController {
       }
     }
 
-    if (hasSessionMentions) {
+    if (hasMentions) {
       const conversationId = state.currentConversationId;
       const capturedSideRuntime = sideChat?.runtime;
       const images = [...(imageOverride ?? composerDraft.images)];
@@ -473,18 +492,18 @@ export class InputController {
         this.deps.getInputEl()?.setAttribute?.('aria-busy', 'true');
         try {
           const resolved = destination === 'side' && capturedSideRuntime
-            ? await capturedSideRuntime.prepareSubmission(sideSignal => resolveSessionMentions(this.deps.plugin, content, sideSignal))
-            : await resolveSessionMentions(this.deps.plugin, content, signal);
+            ? await capturedSideRuntime.prepareSubmission(sideSignal => resolveComposerMentions(this.deps.plugin, content, sideSignal))
+            : await resolveComposerMentions(this.deps.plugin, content, signal);
           signal.throwIfAborted();
           if (state.currentConversationId !== conversationId || !this.deps.canStartTurn()
             || (destination === 'side' && sideChat?.runtime !== capturedSideRuntime)) {
             throw new Error('The destination changed while preparing session references.');
           }
           const turnRequest = { ...captured.turnRequest, text: resolved.text, draftContent: original.content,
-            sessionReferences: resolved.references };
+            ...resolved.context };
           if (destination === 'side') {
             const accepted = await sideChat?.submitToSide(resolved.text, images,
-              { ...sideContext, sessionReferences: resolved.references }, resolved.text);
+              { ...sideContext, ...resolved.context }, resolved.text);
             if (!accepted) throw new Error('The side chat could not accept this message.');
             submission.phase = 'handled';
           } else if (ownsMainTurn) {
@@ -495,12 +514,12 @@ export class InputController {
           } else {
             submission.phase = 'handled';
             const result = await this.#dispatchMessage({ ...options, destination: 'main', content: resolved.text, images, turnRequestOverride: turnRequest }, true, releaseAdmission);
-            if (result === 'rejected') this.deps.drafts.restore(destination, original, { merge: true });
+            if (result === 'rejected') this.#returnUnsent(destination, original);
             if (result === 'queued') submission.phase = 'queued';
           }
         } catch (error) {
           if (submission.phase === 'preparing') {
-            this.deps.drafts.restore(destination, original, { merge: true });
+            this.#returnUnsent(destination, original);
             if (!signal.aborted) new Notice(error instanceof Error ? error.message : String(error));
           } else throw error;
         } finally {
@@ -558,6 +577,12 @@ export class InputController {
       return this.execution.run(this.#resolveMainTurn(content, options), signal);
     });
     return 'handled';
+  }
+
+  /** An edit of an earlier prompt comes back as one only while its preview is still open. */
+  #returnUnsent(destination: ComposerDestination, { content, images, editsPrompt }: ComposerDraft): void {
+    const isEdit = editsPrompt && this.deps.conversationController.isPreviewingBranch;
+    this.deps.drafts.restore(destination, { content, images, ...(isEdit ? { editsPrompt } : {}) }, { merge: true });
   }
 
   /** Captures a main turn when it is admitted to run now. */

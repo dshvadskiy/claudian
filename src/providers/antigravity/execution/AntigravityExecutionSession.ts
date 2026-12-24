@@ -90,7 +90,8 @@ import {
   shouldAutoApproveAntigravityPermission,
 } from '../permissionModes';
 import { ANTIGRAVITY_INLINE_EDIT_TOOLS, prepareAntigravityAgentFile } from '../runtime/AntigravityAgentFiles';
-import { resolveAntigravityExecutionContext } from '../runtime/AntigravityExecutionContext';
+import { type AntigravityExecutionContext, resolveAntigravityExecutionContext } from '../runtime/AntigravityExecutionContext';
+import { deleteAntigravitySession } from '../runtime/AntigravitySessionCleanup';
 import { type AntigravityForkSource, type AntigravityInheritedHistory, parseAntigravityProviderState } from '../types';
 import { ANTIGRAVITY_REPLY_OUTPUT_KINDS, AntigravityBackgroundTurn } from './AntigravityBackgroundTurn';
 import { ANTIGRAVITY_ACP_ARGS, AntigravityNativeConnection } from './AntigravityNativeConnection';
@@ -165,6 +166,8 @@ interface ActiveExecution {
   promptId?: string;
   /** The latest model call this run streamed (`step-<index>`): its fork point. */
   lastStep?: string;
+  /** A checkpoint invalidates the last usage report until another model call reports its context. */
+  checkpoint?: { readonly priorUsage: ACPRequestedTurn['contextUsage'] };
   /** Tool calls this run has streamed; see `presentAntigravityUpdate`. */
   readonly toolCallIds: Set<string>;
   readonly turn: ACPRequestedTurn;
@@ -190,6 +193,7 @@ interface NativeOwner {
   state: { phase: 'initializing' | 'ready' } | { phase: 'loaded'; session: LoadedNativeSession };
   /** Agent selected by this process (`--agent`), checked only when creating a native session. */
   readonly creationAgentName?: string;
+  readonly context: AntigravityExecutionContext;
   readonly native: AntigravityNativeConnection;
   /** The store this process writes, as a host path; null where it cannot be located. */
   readonly store: AntigravityNativeStore | null;
@@ -239,6 +243,11 @@ export class AntigravityExecutionSession implements ProviderExecutionSession, St
     await owner.native.shutdown();
   });
   private providerSessionId: string | undefined;
+  /**
+   * Native sessions this session created and must not leave behind, by id, each with the launch context whose store
+   * holds it: settings can change before disposal. Null when agy keeps them.
+   */
+  private readonly discardedSessions: Map<string, AntigravityExecutionContext> | null;
   private sessionToolRoute: Promise<SessionToolRoute> | null = null;
   private readonly interactionController: ACPInteractionController;
   private readonly questionRouter: AntigravityQuestionRouter;
@@ -252,6 +261,9 @@ export class AntigravityExecutionSession implements ProviderExecutionSession, St
     const providerState = parseAntigravityProviderState(config.resumeSeed?.providerState);
     // A fork already exists natively; it is resumed like a saved session.
     this.providerSessionId = config.resumeSeed?.providerSessionId ?? providerState.forkSessionId;
+    this.discardedSessions = config.nativePersistence === 'disabled-if-supported'
+      || (config.nativePersistence === 'provider-default' && config.lifecycle === 'ephemeral')
+      ? new Map() : null;
     this.state = new SessionSnapshotState({
       providerId: this.providerId,
       providerState: { ...providerState },
@@ -353,6 +365,7 @@ export class AntigravityExecutionSession implements ProviderExecutionSession, St
         this.questionRouter.dismissAll('session-disposed');
         this.state.clearListeners();
         this.#updateSnapshot('disposed');
+        await Promise.all([...this.discardedSessions ?? []].map(([sessionId, context]) => deleteAntigravitySession(context, sessionId)));
       }
     });
   }
@@ -509,16 +522,16 @@ export class AntigravityExecutionSession implements ProviderExecutionSession, St
       }
       // A steer's response confirms neither the original /compact nor usage for the whole run.
       const finishedOriginal = response.stopReason === 'end_turn' && chain.latest === original;
-      const compacted = finishedOriginal && compact !== null;
       let turnStats: TurnStats | undefined;
-      if (compacted) {
-        active.run.emit({ type: 'context_compacted' });
+      if (finishedOriginal && compact) {
+        // With instructions, agy can stream a reply after the checkpoint in the same prompt.
+        if (!active.checkpoint) this.#markCompacted(active);
       } else if (finishedOriginal && response.usage) {
         const elapsed = Date.now() - startedAt;
         const timing = owner.store && last !== null ? readAntigravityTurnTiming(owner.store.root, sessionId, last) : undefined;
         turnStats = antigravityTurnStats(response.usage.outputTokens, timing, elapsed, response.usage.thoughtTokens ?? undefined);
       }
-      this.#finishCompleted(active, response, compacted, turnStats);
+      this.#finishCompleted(active, response, turnStats);
     } catch (error) {
       if (this.#isCancellationRequested(active)) return;
       this.#failRecoverable(active, error);
@@ -600,6 +613,7 @@ export class AntigravityExecutionSession implements ProviderExecutionSession, St
       configOptions: [],
       daemons: new Set(),
       state: { phase: 'initializing' },
+      context,
       creationAgentName,
       native,
       store,
@@ -660,6 +674,7 @@ export class AntigravityExecutionSession implements ProviderExecutionSession, St
       this.#throwIfCancellationRequested(active);
       // This process never loaded the source, so it forks the source as agy last stored it.
       const forkSessionId = await owner.native.forkAfterStep(forkSource.sessionId, forkSource.resumeAt);
+      this.discardedSessions?.set(forkSessionId, owner.context);
       this.#captureSessionId(forkSessionId);
       this.state.deleteProviderStateValue('forkSource');
       if (inheritedHistory) this.state.setProviderStateValue('inheritedHistory', inheritedHistory);
@@ -671,6 +686,7 @@ export class AntigravityExecutionSession implements ProviderExecutionSession, St
     if (!sessionId) {
       created = await owner.native.newSession(request);
       sessionId = created.sessionId;
+      this.discardedSessions?.set(sessionId, owner.context);
       // Publish the recoverable locator before MCP readiness, including when cancellation won the race.
       this.#captureSessionId(sessionId);
       this.promptAnchor = { previousStep: null, sessionId };
@@ -939,7 +955,8 @@ export class AntigravityExecutionSession implements ProviderExecutionSession, St
       if (update.sessionUpdate === 'tool_call' && active && !this.#isCancellationRequested(active)) this.lateWork = { phase: 'idle' };
     }
     if (owner.store && update.sessionUpdate === 'tool_call_update' && update.status === 'completed'
-      && !update.content?.length && update.rawOutput == null && (update.name === 'search_web' || update.name === 'manage_task')) {
+      && !update.content?.length && update.rawOutput == null
+      && (update.name === 'search_web' || update.name === 'manage_task' || update.name === 'run_workflow')) {
       const text = readAntigravityToolOutput(owner.store.root, notification.sessionId, update.toolCallId, update.name);
       if (text) update = { ...update, content: [{ type: 'content', content: { type: 'text', text } }] };
     }
@@ -957,8 +974,7 @@ export class AntigravityExecutionSession implements ProviderExecutionSession, St
           const after = previous === null ? -1 : parseAntigravityStepId(previous ?? '');
           const before = parseAntigravityStepId(step);
           if (after !== null && before !== null && hasAntigravityCheckpoint(owner.store.root, notification.sessionId, after, before)) {
-            active.turn.accept();
-            active.run.emit({ type: 'context_compacted' });
+            this.#markCompacted(active);
           }
         }
         active.lastStep = step;
@@ -1017,19 +1033,24 @@ export class AntigravityExecutionSession implements ProviderExecutionSession, St
     return this.#backgroundTurn()?.turnId ?? this.active?.run.turnId ?? null;
   }
 
-  #finishCompleted(active: ActiveExecution, response: ACPPromptResponse, compacted: boolean, turnStats?: TurnStats): void {
+  #markCompacted(active: ActiveExecution): void {
+    active.turn.accept();
+    active.checkpoint = { priorUsage: active.turn.contextUsage };
+    active.run.emit({ type: 'context_compacted' });
+  }
+
+  #finishCompleted(active: ActiveExecution, response: ACPPromptResponse, turnStats?: TurnStats): void {
     // A successful response proves acceptance even when agy streamed no output for it.
     active.turn.accept();
     if (response.usage) {
       const model = active.request.configuration.model
         ? decodeAntigravityModelId(active.request.configuration.model) ?? undefined
         : undefined;
-      // The response sums every model call in the turn; agy's latest usage_update measures the context. A
-      // compaction's report measures the summarizing call over the old context, so it stays unmeasured until the
-      // next call. An unmeasured context or window reports none, which hides the meter.
+      // The response sums all calls. Only a usage_update after the checkpoint measures the new context.
       const contextUsage = active.turn.contextUsage;
+      const used = contextUsage === active.checkpoint?.priorUsage ? 0 : contextUsage?.used ?? 0;
       const usage = buildACPUsageInfo({
-        contextWindow: { size: contextUsage?.size ?? 0, used: compacted ? 0 : contextUsage?.used ?? 0 },
+        contextWindow: { size: contextUsage?.size ?? 0, used },
         model,
         promptUsage: response.usage,
       });

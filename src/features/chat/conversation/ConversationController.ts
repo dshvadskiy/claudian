@@ -4,15 +4,16 @@ import type {
   ChatMessage,
   Conversation,
   ConversationMutablePatch,
+  ConversationSelections,
   ProviderId,
 } from '@/core/types';
 import type { ChatSessionHost } from '@/features/chat/ChatSessionHost';
-import type { SessionComposerPort } from '@/features/chat/composer/SessionComposer';
+import type { ComposerDraftController } from '@/features/chat/composer/ComposerDraftController';
 import { ConversationBranching } from '@/features/chat/conversation/ConversationBranching';
 import { ConversationRewind, type ConversationSaveOptions } from '@/features/chat/conversation/ConversationRewind';
 import { resolveChatSystemInstructions } from '@/features/chat/execution/chatExecutionConfiguration';
 import type { ChatExecutionCoordinator } from '@/features/chat/execution/ChatExecutionCoordinator';
-import { resolveSessionInstructions } from '@/features/chat/execution/projectInstructions';
+import { resolveSessionInstructions } from '@/features/chat/execution/SessionInstructions';
 import type { LinkedContentController, LinkedContentSubmissionToken } from '@/features/chat/linked-content';
 import type { MessageRenderer } from '@/features/chat/rendering/MessageRenderer';
 import {
@@ -24,11 +25,18 @@ import type { ChatState } from '@/features/chat/state/ChatState';
 /** Longest a progress-only change waits for its coalesced save. */
 const PROGRESS_SAVE_DELAY_MS = 1_000;
 
-export interface ConversationCreationOptions {
+export interface ConversationCreationOptions extends ConversationSelections {
   providerId: ProviderId;
   selectedModel?: string;
   /** The frozen draft seed; the repository drops it if it no longer names a live project at creation. */
   projectId?: string;
+  profileId?: string;
+}
+
+interface DraftContext {
+  projectId?: string;
+  profileId?: string;
+  frozen: boolean;
 }
 
 export interface ConversationCallbacks {
@@ -48,7 +56,7 @@ export interface ConversationControllerDeps {
   renderer: MessageRenderer | null;
   getWelcomeEl: () => HTMLElement | null;
   setWelcomeEl: (el: HTMLElement | null) => void;
-  drafts: SessionComposerPort;
+  drafts: ComposerDraftController;
   session: ConversationSession;
   getLinkedContentController: () => LinkedContentController;
   getExecutionCoordinator: () => ChatExecutionCoordinator | null;
@@ -62,8 +70,8 @@ export interface ConversationControllerDeps {
   onConversationHydrated?: () => void;
   onPersistenceChanged?: () => void;
   onBranchPreviewCancelled?: () => void;
-  /** The blank draft's project seed or its freeze changed; its presentation re-reads them. */
-  onDraftProjectChanged?: () => void;
+  /** The draft's project, profile or lock changed. */
+  onDraftContextChanged?: () => void;
 }
 
 export class ConversationController {
@@ -73,10 +81,10 @@ export class ConversationController {
   private pendingSaves = 0;
   private creation: Promise<void> | null = null;
   /**
-   * The project a blank draft's Conversation joins at creation; same owner and lifetime as its Linked content.
+   * A draft's project and profile have the same lifetime as its Linked content.
    * First-turn admission freezes it until creation settles, so the captured seed and the shown seed cannot diverge.
    */
-  #draftProject: { readonly projectId: string | null; readonly frozen: boolean } = { projectId: null, frozen: false };
+  #draftContext: DraftContext = { frozen: false };
   get hasPendingPersistence(): boolean { return this.pendingSaves > 0 || !!this.pendingProgressSave || !!this.creation; }
   awaitCreation(): Promise<void> { return this.creation ?? Promise.resolve(); }
   readonly #setTransition: ReturnType<ChatState['claimTransitionWriter']>;
@@ -105,7 +113,7 @@ export class ConversationController {
         const conversation = id ? plugin.getConversationSummary(id) : null;
         if (!conversation) throw new Error('Conversation is missing.');
         const promptSettings = { ...plugin.settings };
-        const sessionInstructions = resolveSessionInstructions(plugin.projects, conversation);
+        const sessionInstructions = resolveSessionInstructions(plugin, conversation);
         const executionWorkingDirectory = await ProviderRegistry.resolveExecutionWorkingDirectory(plugin.providerHost, conversation.providerId, workingDirectory);
         return resolveChatSystemInstructions(promptSettings, executionWorkingDirectory, sessionInstructions);
       },
@@ -194,23 +202,34 @@ export class ConversationController {
     return this.#branching.hasDraft;
   }
 
+  get isPreviewingBranch(): boolean {
+    return this.#branching.isPreviewing;
+  }
+
   /** Runs inside the already admitted main turn, without taking a second operation. */
   commitBranchDraft(signal?: AbortSignal): Promise<ConversationBranchResult> {
     return this.#branching.commitDraft(signal);
   }
 
   /**
-   * The project the composer shows: the bound conversation's raw membership, or the blank draft's seed. Only a
-   * draft's project can change, and not while first-turn admission holds it for the pending creation. Reads the
+   * The composer shows the bound conversation's project and profile, or the blank draft's seed. Only a
+   * draft's seed can change, and not while first-turn admission holds it for the pending creation. Reads the
    * session's own conversation id, so it is right before any presentation publishes the runtime (draft handoff).
    */
-  get project(): { projectId: string | undefined; isDraft: boolean; changeable: boolean } {
+  get context(): { projectId?: string; profileId?: string; isDraft: boolean; changeable: boolean } {
     const { plugin, state } = this.deps;
     const conversationId = state.currentConversationId;
     if (conversationId) {
-      return { projectId: plugin.getConversationSummary(conversationId)?.projectId, isDraft: false, changeable: false };
+      const summary = plugin.getConversationSummary(conversationId);
+      return { projectId: summary?.projectId, profileId: summary?.profileId, isDraft: false, changeable: false };
     }
-    return { projectId: this.#draftProject.projectId ?? undefined, isDraft: true, changeable: !this.#draftProject.frozen };
+    const { projectId, profileId, frozen } = this.#draftContext;
+    return { projectId, profileId, isDraft: true, changeable: !frozen };
+  }
+
+  selectProfile(profileId: string | undefined): void {
+    if (!this.context.changeable) return;
+    this.#setDraftContext({ ...this.#draftContext, profileId });
   }
 
   /**
@@ -218,36 +237,37 @@ export class ConversationController {
    * conversation, or frozen its seed, meanwhile; a started session keeps its project here.
    */
   selectProject(projectId: string | null): void {
-    if (this.deps.state.currentConversationId || this.#draftProject.frozen) return;
+    if (this.deps.state.currentConversationId || this.#draftContext.frozen) return;
     this.seedDraftProject(projectId);
   }
 
   /** Seeds the project a blank draft joins when its first input creates the Conversation. */
   seedDraftProject(projectId: string | null): void {
     if (this.deps.state.currentConversationId) throw new Error('Only a blank draft can be seeded with a project');
-    if (this.#draftProject.frozen) throw new Error('The project seed cannot change while the Conversation is being created');
-    this.#setDraftProject({ projectId, frozen: false });
+    if (this.#draftContext.frozen) throw new Error('The project seed cannot change while the Conversation is being created');
+    this.#setDraftContext({ ...this.#draftContext, projectId: projectId ?? undefined });
   }
 
-  /** Captures the seed for the first turn's creation; it stays frozen until creation or `releaseDraftProject`. */
-  freezeDraftProject(): string | null {
-    this.#setDraftProject({ projectId: this.#draftProject.projectId, frozen: true });
-    return this.#draftProject.projectId;
+  /** Captures the seed for the first turn's creation; it stays frozen until creation or `releaseDraftContext`. */
+  freezeDraftContext(): Pick<ConversationCreationOptions, 'projectId' | 'profileId'> {
+    this.#setDraftContext({ ...this.#draftContext, frozen: true });
+    const { projectId, profileId } = this.#draftContext;
+    return { ...(projectId && { projectId }), ...(profileId && { profileId }) };
   }
 
   /** Returns the seed to the draft after its first turn failed before creating the Conversation. */
-  releaseDraftProject(): void {
-    this.#setDraftProject({ projectId: this.#draftProject.projectId, frozen: false });
+  releaseDraftContext(): void {
+    this.#setDraftContext({ ...this.#draftContext, frozen: false });
   }
 
-  #setDraftProject(next: { projectId: string | null; frozen: boolean }): void {
-    const current = this.#draftProject;
-    if (current.projectId === next.projectId && current.frozen === next.frozen) return;
-    this.#draftProject = next;
-    this.deps.onDraftProjectChanged?.();
+  #setDraftContext(next: DraftContext): void {
+    const current = this.#draftContext;
+    if (current.projectId === next.projectId && current.profileId === next.profileId && current.frozen === next.frozen) return;
+    this.#draftContext = next;
+    this.deps.onDraftContextChanged?.();
   }
 
-  /** Creates the Conversation for its first admitted turn and freezes that turn's Linked content and project. */
+  /** Creates the Conversation for its first admitted turn and freezes that turn's Linked content, profile and project. */
   async createConversation(
     token: LinkedContentSubmissionToken,
     options: ConversationCreationOptions,
@@ -264,13 +284,11 @@ export class ConversationController {
   ): Promise<void> {
     const { plugin, state } = this.deps;
     const conversation = await plugin.createConversation({
-      providerId: options.providerId,
-      ...(options.selectedModel ? { selectedModel: options.selectedModel } : {}),
+      ...options,
       ...(token.path ? { linkedContentPath: token.path } : {}),
-      ...(options.projectId ? { projectId: options.projectId } : {}),
     });
     state.currentConversationId = conversation.id;
-    this.#setDraftProject({ projectId: null, frozen: false });
+    this.#setDraftContext({ frozen: false });
 
     this.deps.getLinkedContentController().commitSubmission(token);
   }

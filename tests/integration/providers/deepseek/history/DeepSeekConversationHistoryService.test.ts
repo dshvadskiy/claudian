@@ -2,8 +2,8 @@ import { NativePeer, type NativePeerLifecycle } from '@test/helpers/deepseek/Nat
 import { nativeRequest } from '@test/helpers/deepseek/NativeRequest';
 import { testDate } from '@test/helpers/testClock';
 
+import { encodeSessionMessage } from '@/core/messaging/sessionMessageEnvelope';
 import { extractUserDisplayContent } from '@/core/prompt/promptContext';
-import { encodeSessionMessage } from '@/core/session-tools/sessionMessageEnvelope';
 import { DeepSeekConversationHistoryService } from '@/providers/deepseek/history/DeepSeekConversationHistoryService';
 import { getDeepSeekHome } from '@/providers/deepseek/runtime/DeepSeekHome';
 import type { DeepSeekHost } from '@/providers/deepseek/runtime/DeepSeekHost';
@@ -92,6 +92,23 @@ it('defers native forks to first execution and reads only the selected source pr
   const beyondSource = history.buildForkProviderState('root', 'deepseek:seq:9', state);
   await expect(history.hydrateConversationHistory({ ...input, sessionId: null, providerState: beyondSource }, '/vault'))
     .rejects.toThrow(/checkpoint is not present/i);
+});
+
+it('hydrates a blank native session at its empty-log cursor and notices its first commit', async () => {
+  const ordinary = peer.onCall;
+  let asOfSeq = -1;
+  peer.onCall = (method, args) => {
+    if (method === 'session/projections') return projection(asOfSeq);
+    if (method === 'session/page' && nativeRequest(args).throughSeq! > asOfSeq) throw new Error(`session history cut ${nativeRequest(args).throughSeq} exceeds ${asOfSeq}`);
+    return ordinary(method, args);
+  };
+  await expect(history.hydrateConversationHistory(input, '/vault')).resolves.toEqual({ messages: [] });
+  const blank = await history.readNativeHistoryRevision(input, '/vault');
+  expect(blank).not.toBeNull();
+
+  asOfSeq = 8;
+  expect((await history.hydrateConversationHistory(input, '/vault')).messages).toHaveLength(2);
+  await expect(history.readNativeHistoryRevision(input, '/vault')).resolves.not.toBe(blank);
 });
 
 it('reads a native history revision only from an already-running Host, changing as native commits history', async () => {

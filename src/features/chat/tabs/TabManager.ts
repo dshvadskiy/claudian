@@ -1,7 +1,10 @@
+import { randomUUID } from 'node:crypto';
+
 import { Notice } from 'obsidian';
 
-import { type AppTabManagerState, normalizeTabLabel } from '@/core/bootstrap/tabManagerState';
+import { type AppTabManagerState, normalizeTabLabel, type TabGroup } from '@/core/bootstrap/tabManagerState';
 import type { ProviderId } from '@/core/providers/types';
+import type { ProjectColor } from '@/core/types';
 import type { ChatFeatureHost, TabId } from '@/features/chat/ChatFeatureHost';
 import type { ResolvedDraftOptions } from '@/features/chat/session-messaging/sessionOptionResolution';
 import type { ChatSessionRuntime } from '@/features/chat/sessions/ChatSessionRuntime';
@@ -16,6 +19,7 @@ import { TabCommandDiscovery } from '@/features/chat/tabs/TabCommandDiscovery';
 import {
   type OpenConversationOptions,
   TabConversationNavigation,
+  type TabPlacement,
 } from '@/features/chat/tabs/TabConversationNavigation';
 import {
   createTabIdentity,
@@ -52,6 +56,7 @@ type AdmissionOptions = {
   activate?: boolean;
   lifecycleState?: Extract<AssembledTabRuntime['lifecycleState'], 'provisional' | 'open'>;
   draft?: DraftRequest;
+  placement?: TabPlacement;
 };
 
 /** In the narrow layout a saved preview of a session that has a narrow tab returns to that tab. */
@@ -63,6 +68,9 @@ function returnPreviewToNarrowTab(state: AppTabManagerState): AppTabManagerState
   if (!narrowTab) return state;
   return { ...state, openTabs: state.openTabs.filter(tab => tab !== preview), activeTabId: narrowTab.tabId };
 }
+
+/** New groups rotate through the colors no tab state uses, so a fresh tint never reads as a status. */
+const AUTOMATIC_GROUP_COLORS: readonly ProjectColor[] = ['blue', 'purple', 'pink', 'gray'];
 
 /** The compact default: tab commands keep their in-tab behavior and no viewer slot shows previews. */
 const DEFAULT_LAYOUT_POLICY: TabLayoutPolicy = {
@@ -149,7 +157,9 @@ export class TabManager implements TabManagerInterface {
       view,
       membership,
       switchToTab: tabId => this.switchToTab(tabId),
-      createTab: (conversationId, activate) => this.createTab(conversationId, undefined, { activate }),
+      createTab: (conversationId, activate, placement) => (
+        this.#createTab(conversationId, undefined, { activate, placement, draft: { kind: 'new' } })
+      ),
       discardTab: tabId => this.#discardSuperseded(tabId),
       rebind: (tab, id, isCurrent) => this.rebindTab(tab, id, isCurrent),
     });
@@ -191,7 +201,7 @@ export class TabManager implements TabManagerInterface {
       switchToTab: tabId => this.switchToTab(tabId),
       closeTab: tabId => this.closeTab(tabId),
       discardTab: tabId => this.#discardSuperseded(tabId),
-      rebind: (tab, id, isCurrent) => this.rebindTab(tab, id, isCurrent, { parkSourceDrafts: true }),
+      rebind: (tab, id, isCurrent) => this.rebindTab(tab, id, isCurrent, { keepSourceDrafts: true }),
       unloadTab: tab => this.#unloadTab(tab),
       handOver: (tabId, successorId) => this.closePolicy.handOver(tabId, successorId),
     });
@@ -361,6 +371,12 @@ export class TabManager implements TabManagerInterface {
 
     let rollbackActiveTabId = membership.getActiveTabId();
     membership.install(tab);
+    // Placed before it is published, so it never moves back over a change the user makes while it loads.
+    if (options.placement) {
+      const { index, group } = options.placement;
+      const others = membership.getTabIdentities().filter(identity => identity.id !== runtimeTabId);
+      membership.move(runtimeTabId, others[index]?.id ?? null, group);
+    }
     try {
       if (activate) {
         await this.activation.activateAdmitted(tab.id, activationRequestRevision, previousTabId => {
@@ -382,7 +398,7 @@ export class TabManager implements TabManagerInterface {
     }
 
     membership.admit(tab.id);
-    this.drafts.commit(tab);
+    this.drafts.releaseCompact(tab.id);
     this.providerPresence.startForTab(tab);
     if (membership.getActiveTabId() === tab.id) membership.recordCommittedActivation(tab.id);
 
@@ -470,12 +486,12 @@ export class TabManager implements TabManagerInterface {
     source: AssembledTabRuntime,
     conversationId: string | null,
     isCurrent: () => boolean = () => this.membership.isTabAlive(source),
-    options: { parkSourceDrafts?: boolean; seed?: DraftSeed } = {},
+    options: { keepSourceDrafts?: boolean; seed?: DraftSeed } = {},
   ): Promise<AssembledTabRuntime | null> {
     const canProceed = () => isCurrent() && this.membership.isTabStateMutable(source);
     if (!canProceed()) return null;
     if (conversationId && source.conversationId === conversationId) return source;
-    const keepSource = () => !options.parkSourceDrafts && this.drafts.needsFirstTurnOwner(source);
+    const keepSource = () => !options.keepSourceDrafts && this.drafts.needsFirstTurnOwner(source);
     const openSeparately = async () => {
       const created = await this.createTab(conversationId, undefined, { seed: options.seed });
       if (created && !isCurrent() && !created.session.isUserClaimed) {
@@ -513,14 +529,22 @@ export class TabManager implements TabManagerInterface {
       target.session.setLabel(source.label ?? null);
       // A branch preview's prefilled prompt belongs to the source transcript; restore the user's own draft first.
       source.controllers.conversationController.cancelBranchDraft();
-      this.drafts.prepare(target, { kind: 'new', seed: options.seed }, options.parkSourceDrafts ? undefined : source);
+      // Unsent text stays with its conversation. A main draft moves along only when nothing could show it
+      // again: compact keeps no way back to a never-sent blank session, and a deleted conversation has none.
+      const carriesDraft = !options.keepSourceDrafts
+        && !(source.conversationId && this.plugin.getConversationMetadata(source.conversationId));
+      this.drafts.prepare(target, { kind: 'new', seed: options.seed });
       const wasActive = this.membership.getActiveTabId() === source.id;
       if (wasActive) deactivateTab(source);
       this.membership.install(target);
+      let undoCarry: (() => void) | null = null;
       try {
+        // A side draft never moves: it was written for the source session's side chat.
+        if (carriesDraft) undoCarry = target.controllers.drafts.takeMainFrom(source.controllers.drafts);
         this.commandDiscovery.invalidateTab(source.id);
         if (wasActive) await this.activation.activateAdmitted(target.id, null, () => undefined);
       } catch (error) {
+        undoCarry?.();
         this.membership.install(source);
         if (wasActive) {
           activateTab(source);
@@ -528,8 +552,8 @@ export class TabManager implements TabManagerInterface {
         }
         throw error;
       }
-      if (options.parkSourceDrafts) this.drafts.leavePreview(source);
-      this.drafts.commit(target);
+      if (!carriesDraft) this.drafts.leaveSession(source);
+      this.drafts.releaseCompact(target.id);
       // Membership has committed. Cleanup or observer failures cannot retract the new binding.
       try { await destroyTab(source); } catch (error) {
         new Notice(error instanceof Error ? error.message : 'Failed to release the previous tab presentation');
@@ -544,10 +568,8 @@ export class TabManager implements TabManagerInterface {
     }
   }
 
-  /** Even an unclaimed tab may have received parked or recovered input at admission. */
   #discardSuperseded(tabId: TabId): Promise<boolean> {
     const tab = this.getTab(tabId);
-    if (tab) this.drafts.park(tab);
     // A cancelled compact admission returns to the previous selection, not its nearest neighbour.
     if (tab?.lifecycleState === 'open' && this.membership.getActiveTabId() === tabId) {
       const previous = this.membership.getRetainedActiveTabId(tabId, true);
@@ -705,6 +727,7 @@ export class TabManager implements TabManagerInterface {
   async restoreState(savedState: AppTabManagerState): Promise<void> {
     const { membership } = this;
     const state = this.layoutPolicy.showsPreviews() ? savedState : returnPreviewToNarrowTab(savedState);
+    const groups = new Map(state.tabGroups?.map(group => [group.id, group]));
     for (const tabState of state.openTabs) {
       const conversation = tabState.conversationId
         ? this.plugin.getConversationSummary(tabState.conversationId)
@@ -725,8 +748,14 @@ export class TabManager implements TabManagerInterface {
       const identity = createTabIdentity(this.plugin.settings,
         conversation,
         { ...tabState, lifecycleState });
-      membership.addRestored(identity);
+      membership.addRestored(identity, groups.get(tabState.groupId ?? '') ?? null);
       this.providerPresence.startForTab(identity);
+    }
+
+    // The saved selection counts as the tab last worked in, so showing it again leaves its group folded.
+    const selectedId = returnPreviewToNarrowTab(savedState).activeTabId;
+    if (selectedId && membership.getIdentity(selectedId)?.lifecycleState === 'open') {
+      membership.recordCommittedActivation(selectedId);
     }
 
     // The wide layout never shows narrow tabs: show the saved preview, else the active tab's session.
@@ -775,7 +804,6 @@ export class TabManager implements TabManagerInterface {
   async #unloadTab(tab: AssembledTabRuntime): Promise<void> {
     const { membership } = this;
     if (membership.getTab(tab.id) !== tab || !membership.isTabAlive(tab) || tab.lifecycleState !== 'open') return;
-    this.drafts.park(tab);
     if (!tab.conversationId) this.drafts.holdCompact(tab.id, tab);
     if (membership.getActiveTabId() === tab.id) {
       deactivateTab(tab);
@@ -826,11 +854,59 @@ export class TabManager implements TabManagerInterface {
   }
 
   /**
-   * Moves a tab before another tab, or to the end (null). Order persists with the tab identities;
-   * no tab reloads and the active tab stays active.
+   * Moves a tab before another tab, or to the end (null), into `group` or out of any group (null). Order and
+   * groups persist with the tab identities; no tab reloads and the active tab stays active.
    */
-  moveTab(tabId: TabId, beforeTabId: TabId | null): void {
-    if (!this.isTabLive(tabId) || !this.membership.move(tabId, beforeTabId)) return;
+  moveTab(tabId: TabId, beforeTabId: TabId | null, group: TabGroup | null): void {
+    if (this.isTabLive(tabId) && this.membership.move(tabId, beforeTabId, group)) this.#publishOrder();
+  }
+
+  /** Starts a group around one tab and returns its ID; null when the tab is no longer live. */
+  createTabGroup(tabId: TabId): string | null {
+    if (!this.isTabLive(tabId)) return null;
+    const ids = this.membership.getTabIdentities().map(identity => identity.id);
+    const groups = this.membership.getGroups();
+    const uses = (color: ProjectColor): number => groups.filter(group => group.color === color).length;
+    const baseName = t('chat.tabNavigation.defaultGroupName');
+    let name = baseName;
+    for (let count = 2; groups.some(group => group.name === name); count++) name = `${baseName} ${count}`;
+    const group: TabGroup = {
+      id: randomUUID(),
+      name,
+      color: AUTOMATIC_GROUP_COLORS.reduce((best, color) => (uses(color) < uses(best) ? color : best)),
+      collapsed: false,
+    };
+    this.moveTab(tabId, ids[ids.indexOf(tabId) + 1] ?? null, group);
+    return group.id;
+  }
+
+  /** Changes a group; its name is normalized like a tab's, and a blank one keeps the current name. */
+  updateTabGroup(groupId: string, { name, ...patch }: Partial<Omit<TabGroup, 'id'>>): void {
+    const normalized = name === undefined ? null : normalizeTabLabel(name);
+    const changes = normalized === null ? patch : { ...patch, name: normalized };
+    if (!this.membership.isDestroyed() && this.membership.updateGroup(groupId, changes)) this.#publishOrder();
+  }
+
+  /** Makes a tab visible in the bar by unfolding the group that hides it. */
+  unfoldTab(tabId: TabId): void {
+    if (!this.membership.isDestroyed() && this.membership.unfold(tabId)) this.#publishOrder();
+  }
+
+  /** Moves a whole group before a tab, or to the end (null). */
+  moveTabGroup(groupId: string, beforeTabId: TabId | null): void {
+    if (!this.membership.isDestroyed() && this.membership.moveGroup(groupId, beforeTabId)) this.#publishOrder();
+  }
+
+  /** Dissolves a group; its tabs stay open in place. */
+  ungroupTabs(groupId: string): void {
+    if (!this.membership.isDestroyed() && this.membership.ungroup(groupId)) this.#publishOrder();
+  }
+
+  getTabGroup(tabId: TabId): TabGroup | null {
+    return this.membership.getGroup(tabId);
+  }
+
+  #publishOrder(): void {
     try {
       this.callbacks.onTabOrderChanged?.();
     } catch {
@@ -848,6 +924,7 @@ export class TabManager implements TabManagerInterface {
     const activeTabId = this.membership.getActiveTabId();
     return identities.map((tab, index) => {
       const runtime = this.getTab(tab.id);
+      const group = this.membership.getGroup(tab.id);
       return {
         id: tab.id,
         index: index + 1,
@@ -857,6 +934,7 @@ export class TabManager implements TabManagerInterface {
         isWorking: this.isTabWorking(tab.id),
         attention: this.#sessionOf(tab.id)?.statusAttention ?? null,
         canClose: identities.length > 1 || !!tab.conversationId || !!runtime?.state.messages.length,
+        ...(group ? { group } : {}),
       };
     });
   }

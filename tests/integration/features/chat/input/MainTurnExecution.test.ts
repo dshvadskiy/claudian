@@ -4,6 +4,7 @@ import { FakeBranchSession } from '@test/helpers/ChatExecutionHarness';
 import { createFixture, waitForCall } from '@test/helpers/ChatInputHarness';
 import { conversationRecord } from '@test/helpers/features/chat/ConversationFixture';
 import { createProjectsFake, projectRecord } from '@test/helpers/features/chat/ProjectsFake';
+import { sessionMail } from '@test/helpers/features/chat/sessionMail';
 import { testDate } from '@test/helpers/testClock';
 import { Notice } from 'obsidian';
 
@@ -219,11 +220,34 @@ describe('MainTurnExecution', () => {
       return { fixture, projects, record, leave: () => { projectId = undefined; } };
     }
 
+    it('reads the profile between custom and project instructions on each turn', async () => {
+      const { fixture, record } = await memberFixture();
+      const profile = await fixture.plugin.profiles.save({
+        name: 'Writer', description: '', prompt: 'Write clearly.', providerId: 'claude', model: 'sonnet',
+        reasoning: 'high', permissionMode: 'normal',
+      });
+      Object.assign(fixture.plugin.settings, { systemPrompt: 'Custom voice.' });
+      Object.assign(fixture.plugin, {
+        getConversationSummary: (id: string) => ({ id, providerId: 'claude', projectId: record.id, profileId: profile.id }),
+      });
+      await fixture.controller.sendMessage({ content: 'before edit' });
+      await fixture.plugin.profiles.save({ ...profile, name: 'Editor', prompt: 'Check spelling.' });
+      await fixture.controller.sendMessage({ content: 'after edit' });
+      await fixture.plugin.profiles.remove(profile.id);
+      await fixture.controller.sendMessage({ content: 'after deletion' });
+      const prompts = [0, 1, 2].map(index => systemInstructions(fixture, index).instructions);
+      expect(prompts[0]).toMatch(/Custom voice\.[\s\S]*Write clearly\.[\s\S]*Ship the beta\./);
+      expect(prompts[1]).toContain('Check spelling.');
+      expect(prompts[1]).not.toContain('Write clearly.');
+      expect(prompts[2]).toContain('Ship the beta.');
+      expect(prompts[2]).not.toContain('Check spelling.');
+    });
+
     it('resolves the live project paragraph for user and session-message turns, applying edits at the next turn', async () => {
       const { fixture, projects, record } = await memberFixture();
 
       await fixture.controller.sendMessage({ content: 'user turn' });
-      await fixture.controller.sendSessionMessage(message, { assertBeforeHandoff: () => undefined, onUnsent: () => undefined });
+      await fixture.controller.sendSessionMessage(sessionMail(message), { assertBeforeHandoff: () => undefined, onUnsent: () => undefined });
       const edited = { ...record, instructions: 'Ship the stable release.' };
       projects.put(edited);
       await fixture.controller.sendMessage({ content: 'after edit' });
@@ -243,7 +267,7 @@ describe('MainTurnExecution', () => {
       if (change === 'removed') leave();
       else projects.remove(record.id);
       await fixture.controller.sendMessage({ content: 'normal turn' });
-      await fixture.controller.sendSessionMessage(message, { assertBeforeHandoff: () => undefined, onUnsent: () => undefined });
+      await fixture.controller.sendSessionMessage(sessionMail(message), { assertBeforeHandoff: () => undefined, onUnsent: () => undefined });
 
       expect(systemInstructions(fixture, 0)).toEqual(mainAgent(fixture, renderProjectMemberInstructions(record)));
       expect(systemInstructions(fixture, 1)).toEqual(mainAgent(fixture));
@@ -556,12 +580,12 @@ describe('MainTurnExecution', () => {
     });
 
     await fixture.controller.sendSessionMessage(
-      { from: 'Sender', sessionId: 'sender', text: 'Please inspect this' },
+      sessionMail({ from: 'Sender', sessionId: 'sender', text: 'Please inspect this' }),
       { assertBeforeHandoff: () => undefined, onUnsent },
     );
 
-    // The unsent message returns to its mailbox; the rolled-back turn has no reply to carry the error.
-    expect(onUnsent).toHaveBeenCalled();
+    // A transport failure can lose the acknowledgement of a delivered prompt.
+    expect(onUnsent).not.toHaveBeenCalled();
     expect(fixture.state.messages).toEqual([]);
     expect(fixture.state.activity?.kind).not.toBe('error');
   });

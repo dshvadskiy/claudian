@@ -23,10 +23,11 @@ import { FakeSideBackend } from '@test/helpers/features/chat/SideChatSessionHarn
 import { renderFencesAsHost } from '@test/helpers/obsidianFenceRendering';
 import { testClock } from '@test/helpers/testClock';
 import { createWSLDistroFixture } from '@test/helpers/WSLProcessFixture';
-import { within } from '@testing-library/dom';
+import { fireEvent, within } from '@testing-library/dom';
 import { Component, Events, MarkdownRenderer, Notice, TFile } from 'obsidian';
 import type { Mock } from 'vitest';
 
+import { ProfileStore } from '@/app/profiles/ProfileStore';
 import { ProjectStore } from '@/app/projects/ProjectStore';
 import * as metadataMigration from '@/app/settings/SelectedModelMetadataMigration';
 import { SessionStorage } from '@/app/storage/SessionStorage';
@@ -60,6 +61,8 @@ describe('ClaudianPlugin', () => {
     fixture = createPluginFixture(ClaudianPlugin);
     return fixture.dispose;
   });
+
+  const allowPluginAPI = () => fixture.host.mutateSettings(settings => { settings.allowPluginAPIActions = true; });
 
   function getRegisteredCommand(commandId: string) {
     const call = (fixture.plugin.addCommand as Mock).mock.calls.find(
@@ -114,6 +117,18 @@ describe('ClaudianPlugin', () => {
     expect(scale()).toBe('0.9');
     fixture.plugin.onunload();
     expect(scale()).toBe('');
+  });
+
+  it('keeps the opted-in palette on the window body only until unload', async () => {
+    const { body } = fixture.app.workspace.containerEl.ownerDocument;
+    const enabled = () => body.classList.contains('claudian-color-blind-friendly');
+    await fixture.plugin.onload();
+    expect(fixture.plugin.settings.colorBlindFriendlyColors).toBe(false);
+    expect(enabled()).toBe(false);
+    await fixture.host.mutateSettings(settings => { settings.colorBlindFriendlyColors = true; });
+    expect(enabled()).toBe(true);
+    fixture.plugin.onunload();
+    expect(enabled()).toBe(false);
   });
 
   it('publishes committed presentation settings to every view after persistence', async () => {
@@ -287,22 +302,21 @@ describe('ClaudianPlugin', () => {
       vi.spyOn(MarkdownRenderer, 'render').mockImplementation(async (_app, text, el) => renderFencesAsHost(text, el as HTMLElement));
       const source = '~~~claudian-widget\nChart\n~~~';
       await renderer.renderContent(root, source + '\n\n' + source, { widgets: true });
-      const [visible, unseen] = root.querySelectorAll('iframe');
-      const pending = unseen.closest('.claudian-widget')!;
-      triggerIntersection(visible.closest('.claudian-widget')!, true);
-      expect(visible.hasAttribute('srcdoc')).toBe(true);
-      expect(unseen.hasAttribute('srcdoc')).toBe(false);
+      const [visible, pending] = root.querySelectorAll('.claudian-widget');
+      triggerIntersection(visible, true);
+      expect(visible.querySelector('iframe[srcdoc]')).not.toBeNull();
+      expect(pending.querySelector('iframe')).toBeNull();
 
       await chat.mutateSettings(settings => { settings.enableWidgets = false; });
       triggerIntersection(pending, true);
-      expect(unseen.hasAttribute('srcdoc')).toBe(false);
       expect(root.querySelector('iframe')).toBeNull();
       expect(within(root).getAllByRole('button', { name: 'Copy claudian-widget code' })).toHaveLength(2);
 
       await chat.mutateSettings(settings => { settings.enableWidgets = true; });
-      const restored = root.querySelector('iframe')!;
-      triggerIntersection(restored.closest('.claudian-widget')!, true);
-      expect(restored.hasAttribute('srcdoc')).toBe(true);
+      expect(root.querySelector('iframe')).toBeNull();
+      triggerIntersection(visible, true);
+      expect(visible.querySelector('iframe[srcdoc]')).not.toBeNull();
+      expect(pending.querySelector('iframe')).toBeNull();
     });
 
     it('writes the widget guide after layout while widgets are on, and again when they are turned back on', async () => {
@@ -631,6 +645,7 @@ describe('ClaudianPlugin', () => {
       mockMetadataSources(...rows);
       await fixture.plugin.onload();
       expect(scan).not.toHaveBeenCalled();
+      await allowPluginAPI();
       const client = fixture.plugin.api!.listSessions({ limit: 1 });
       const binding = fixture.host.bindSessionTools('caller');
       try {
@@ -664,6 +679,7 @@ describe('ClaudianPlugin', () => {
         await release.promise;
         return 0;
       });
+      await allowPluginAPI();
       const ids = async () => (await fixture.plugin.api!.listSessions()).sessions.map(session => session.sessionId);
       const listed = vi.fn();
       const early = ids().then(listed);
@@ -695,6 +711,7 @@ describe('ClaudianPlugin', () => {
         .mockResolvedValueOnce({ records: deviceMetadataRecords(...rows), complete: true, invalidMetadataCount: 0 });
       await fixture.plugin.onload();
       await fixture.host.ensureConversationMetadataLoaded(['known']);
+      await allowPluginAPI();
       const ids = async () => (await fixture.plugin.api!.listSessions()).sessions.map(row => row.sessionId);
       expect(await ids()).toEqual(['known']);
       expect(await ids()).toEqual(['later', 'known']);
@@ -1590,6 +1607,7 @@ describe('ClaudianPlugin', () => {
   describe('outside-client API', () => {
     it('publishes the API and fires the turn-ended workspace event once a session settles', async () => {
       await fixture.plugin.onload();
+      await allowPluginAPI();
       expect(fixture.plugin.api.version).toBe(1);
       expect(fixture.plugin.api.getActiveSessionId()).toBeNull();
       const host = fixture.host;
@@ -1622,7 +1640,50 @@ describe('ClaudianPlugin', () => {
       return backend;
     }
 
-    it('opens a separate draft and submits the selected model, project and note only on manual send', async () => {
+    it.each(['preparing', 'running'])('reports only undelivered messages after a reload while %s without plugin unload', async phase => {
+      const backend = await setupClientBackend();
+      const { host } = fixture;
+      const sender = await host.createConversation();
+      const recipient = await host.createConversation();
+      const binding = host.bindSessionTools(sender.id);
+      const signal = new AbortController().signal;
+      const send = (text: string) => binding.port.send({ sessionId: recipient.id, text }, signal);
+      const preparing = deferred<void>();
+      const release = deferred<void>();
+      if (phase === 'preparing') {
+        vi.spyOn(host.executionPersistence, 'assertConversationExecutionAuthority').mockImplementationOnce(() => {
+          preparing.resolve();
+          return release.promise;
+        });
+      }
+      try {
+        const first = phase === 'preparing' ? preparing.promise : backend.nextRequest(() => true);
+        expect((await send('First')).status).toBe('started');
+        await first;
+        expect((await send('Waiting one')).status).toBe('queued');
+        expect((await send('Waiting two')).status).toBe('queued');
+        binding.dispose();
+        window.dispatchEvent(new Event('pagehide'));
+
+        // A reload destroys the old window without calling onunload or waiting for promises.
+        const restarted = fixture.createPlugin();
+        await restarted.onload();
+        const other = restarted['chatHost'].bindSessionTools(recipient.id);
+        const resumed = restarted['chatHost'].bindSessionTools(sender.id);
+        expect(await other.port.listProfiles(signal)).not.toHaveProperty('undeliveredMessages');
+        expect(await resumed.port.listProfiles(signal)).toMatchObject({
+          undeliveredMessages: [{ sessionId: recipient.id, count: phase === 'preparing' ? 3 : 2 }],
+        });
+        expect(await resumed.port.listProfiles(signal)).not.toHaveProperty('undeliveredMessages');
+        other.dispose();
+        resumed.dispose();
+      } finally {
+        // The old window must report drops before any asynchronous preparation can unwind.
+        release.resolve();
+      }
+    });
+
+    async function setupDraftView(width: number) {
       const project = projectRecord({ id: 'research', instructions: 'Use footnotes.' });
       vi.spyOn(ProjectStore.prototype, 'load').mockResolvedValue({ records: [project], invalidCount: 0 });
       const backend = await setupClientBackend();
@@ -1635,7 +1696,9 @@ describe('ClaudianPlugin', () => {
       vi.spyOn(app.vault, 'getAllLoadedFiles').mockReturnValue([note]);
       const events = new Events();
       Object.assign(app.workspace, { on: events.on.bind(events), offref: events.offref.bind(events) });
-      const view = await createClaudianView({ host, contentEl: document.body.createDiv() });
+      const contentEl = document.body.createDiv();
+      contentEl.getBoundingClientRect = () => new DOMRect(0, 0, width, 0);
+      const view = await createClaudianView({ host, contentEl });
       view.load();
       onTestFinished(async () => { await view.onClose(); view.unload(); });
       await view.onOpen();
@@ -1643,6 +1706,11 @@ describe('ClaudianPlugin', () => {
       const leaf = { view, loadIfDeferred: vi.fn(async () => undefined) };
       Object.assign(view, { leaf });
       app.workspace.getLeavesOfType.mockReturnValue([leaf]);
+      return { view, plugin, host, backend, project, note };
+    }
+
+    it('opens a separate draft and submits the selected model, project and note only on manual send', async () => {
+      const { view, plugin, host, backend, project, note } = await setupDraftView(400);
       const original = view.getTabManager()!.getActiveTab()!;
       original.controllers.drafts.restore('main', { content: 'keep' });
       const before = await plugin.api.listSessionOptions();
@@ -1670,6 +1738,38 @@ describe('ClaudianPlugin', () => {
       expect(first.context?.linkedContent).toEqual({ path: note.path });
       expect(first.input).toEqual([{ type: 'text', text: 'Summarize' }]);
       expect(host.getConversationList()).toHaveLength(1);
+    });
+
+    it.each([['compact', 400], ['wide', 640]] as const)('opens an editable profile in a fresh %s draft and uses it on first send', async (layout, width) => {
+      const profile = {
+        id: 'profile-1', name: 'Reviewer', prompt: 'Check the evidence.', description: '', providerId: 'claude',
+        model: 'claude-code/claude-sonnet-4-5', reasoning: 'low', permissionMode: 'yolo',
+      };
+      vi.spyOn(ProfileStore.prototype, 'load').mockResolvedValue({ records: [profile], invalidCount: 0 });
+      const { view, plugin, host, backend, project } = await setupDraftView(width);
+      const defaults = structuredClone(host.settings);
+      await plugin.api.openDraft({ text: 'Summarize', profile: 'reviewer', projectId: project.id });
+      const draft = view.getTabManager()!.getActiveTab()!;
+      expect(draft.lifecycleState).toBe(layout === 'wide' ? 'provisional' : 'open');
+      expect(host.getConversationList()).toHaveLength(0);
+      expect(backend.sessions).toHaveLength(0);
+      const ui = within(draft.dom.inputComposerEl);
+      expect(ui.getByRole('button', { name: 'Permission mode: YOLO' })).toBeDefined();
+      fireEvent.click(ui.getByRole('button', { name: /^Model:/ }));
+      fireEvent.click(ui.getByRole('button', { name: 'Profile Reviewer' }));
+      expect(ui.getByRole('option', { name: /^Reviewer/, selected: true })).toBeDefined();
+      fireEvent.click(ui.getByRole('button', { name: /^Model:/ }));
+      expect(host.settings).toEqual(defaults);
+
+      const request = backend.nextRequest(() => true);
+      const sending = draft.controllers.inputController.sendMessage();
+      const first = await request;
+      backend.latest.complete();
+      await sending;
+      expect(first.configuration).toMatchObject({ model: profile.model, reasoning: 'low', permissionMode: 'yolo' });
+      expect(first.configuration.systemInstructions.instructions).toContain(profile.prompt);
+      expect(first.configuration.systemInstructions.instructions).toContain(project.instructions);
+      expect(host.getConversationSummary(draft.conversationId!)?.profileId).toBe(profile.id);
     });
 
     it('refuses delivery if the project is archived while session creation waits for the archive write', async () => {
@@ -1819,11 +1919,16 @@ describe('ClaudianPlugin', () => {
       });
     });
 
-    it('publishes session progress and interaction changes as workspace events', async () => {
+    it('publishes workspace events only while the plugin API is allowed', async () => {
       await fixture.plugin.onload();
       const host = fixture.host;
       const conversation = await host.createConversation();
       const runtime = host.sessionRuntimes.ensure({ conversationId: conversation.id, providerId: conversation.providerId, draftModel: null });
+      runtime.signal({ type: 'progress', progress: { kind: 'text', messageId: 'm', blockIndex: 0, text: 'Private' } });
+      runtime.signal({ type: 'interaction', interactionId: 'early', pending: true });
+      await runtime.turns.run(async () => undefined);
+      expect(fixture.app.workspace.trigger).not.toHaveBeenCalled();
+      await allowPluginAPI();
       runtime.signal({ type: 'progress', progress: { kind: 'text', messageId: 'm', blockIndex: 0, text: 'Hi' } });
       runtime.signal({ type: 'interaction', interactionId: 'ask', pending: true });
       runtime.signal({ type: 'interaction', interactionId: 'ask', pending: false });
@@ -1834,16 +1939,16 @@ describe('ClaudianPlugin', () => {
       ]);
     });
 
-    it('routes openSession through the workspace chat views once the user allows actions, refusing sessions that do not exist', async () => {
+    it('routes openSession through the workspace chat views once the user allows the API, refusing sessions that do not exist', async () => {
       // A placement leaf whose view never mounts: reaching it proves the API opened through the workspace views.
       const rightLeaf = { setViewState: vi.fn().mockResolvedValue(undefined) };
       fixture.app.workspace.getLeavesOfType.mockReturnValue([]);
       fixture.app.workspace.getRightLeaf.mockReturnValue(rightLeaf);
       await fixture.plugin.onload();
-      // Acting members are off by default and follow the committed setting without republishing the API.
+      // The API is off by default and follows the committed setting without being republished.
       await expect(fixture.plugin.api.openDraft()).rejects.toThrow('Other plugins are not allowed');
-      await expect(fixture.plugin.api.openSession('missing')).rejects.toThrow('Other plugins are not allowed to act through the Claudian API');
-      await fixture.host.mutateSettings(settings => { settings.allowPluginAPIActions = true; });
+      await expect(fixture.plugin.api.openSession('missing')).rejects.toThrow('Other plugins are not allowed to use the Claudian API');
+      await allowPluginAPI();
       await expect(fixture.plugin.api.openDraft({ projectId: 'missing' })).rejects.toThrow(/project/i);
       await expect(fixture.plugin.api.openSession('missing')).rejects.toThrow('The session does not exist or is archived');
       expect(rightLeaf.setViewState).not.toHaveBeenCalled();

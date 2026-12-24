@@ -2,8 +2,9 @@ import type { ProviderSessionEvent } from '@/core/execution';
 import { withExecutionUsageModel } from '@/features/chat/execution/usageModel';
 
 type BackgroundTurn =
-  | { phase: 'running'; sequence: number; model: string | undefined }
-  | { phase: 'settling' | 'completed' };
+  | { phase: 'running'; sequence: number; model: string | undefined; kind: 'main' | 'child' | 'interaction' }
+  | { phase: 'settling'; kind: 'main' | 'child' | 'interaction' }
+  | { phase: 'completed' };
 
 /** One native session's ordered event and background-turn identity, reset with that session. */
 export class SessionEventStream {
@@ -15,6 +16,21 @@ export class SessionEventStream {
   get hasBackgroundWork(): boolean {
     for (const turn of this.#background.values()) {
       if (turn.phase !== 'completed') return true;
+    }
+    return false;
+  }
+
+  get hasMainBackgroundTurn(): boolean {
+    for (const turn of this.#background.values()) {
+      if (turn.phase !== 'completed' && turn.kind !== 'child') return true;
+    }
+    return false;
+  }
+
+  /** An interaction can occupy the main session without opening a transcript turn. */
+  get writingMainHistory(): boolean {
+    for (const turn of this.#background.values()) {
+      if (turn.phase !== 'completed' && turn.kind === 'main') return true;
     }
     return false;
   }
@@ -42,14 +58,14 @@ export class SessionEventStream {
       const previous = this.#background.get(turnId);
       if (event.type === 'background_turn_started') {
         if (previous || sequence <= 0) return null;
-        this.#background.set(turnId, { phase: 'running', sequence, model });
+        this.#background.set(turnId, { phase: 'running', sequence, model, kind: event.subagentId !== undefined ? 'child' : event.interactionOnly ? 'interaction' : 'main' });
         originModel = model;
       } else {
         if (previous?.phase !== 'running' || sequence <= previous.sequence) return null;
         previous.sequence = sequence;
         originModel = previous.model;
         if (event.type === 'background_turn_completed') {
-          this.#background.set(turnId, { phase: 'settling' });
+          this.#background.set(turnId, { phase: 'settling', kind: previous.kind });
         }
       }
     } else {

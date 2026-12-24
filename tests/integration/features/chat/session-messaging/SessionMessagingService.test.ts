@@ -5,31 +5,38 @@ import { deferred } from '@test/helpers/async';
 import { claudeCatalogFixture } from '@test/helpers/claudeModels';
 import { TEST_CODEX_CATALOG } from '@test/helpers/codexModels';
 import { DEFAULT_CLAUDIAN_SETTINGS } from '@test/helpers/defaultSettings';
+import { createFeatureHostFixture } from '@test/helpers/FeatureHostFixture';
 import { approvalDecisionOptions } from '@test/helpers/features/chat/approvalDecisionOptions';
 import { createChatFeatureHost } from '@test/helpers/features/chat/ChatFeatureHostFixture';
 import { createProjectsFake, projectRecord } from '@test/helpers/features/chat/ProjectsFake';
+import { createReadingClaudianAPI } from '@test/helpers/features/chat/ReadingClaudianAPI';
 import { createSessionRuntimePool } from '@test/helpers/features/chat/SessionRuntimePoolHarness';
 import { FakeSideBackend } from '@test/helpers/features/chat/SideChatSessionHarness';
 import { modelCatalogCases } from '@test/helpers/providerModelCatalogs';
-import { testDate } from '@test/helpers/testClock';
+import { testDate, testTime } from '@test/helpers/testClock';
 import { waitFor } from '@testing-library/dom';
-import { App } from 'obsidian';
+import { App, Notice } from 'obsidian';
 
 import { ConversationRepository } from '@/app/conversations/ConversationRepository';
+import { ProfileService } from '@/app/profiles/ProfileService';
+import { ProfileStore } from '@/app/profiles/ProfileStore';
 import type { ConversationPersistence } from '@/app/storage/ConversationPersistenceStore';
 import { type ProviderExecutionRequest } from '@/core/execution';
+import { decodeSessionMessage } from '@/core/messaging/sessionMessageEnvelope';
 import { buildSystemPrompt } from '@/core/prompt/mainAgent';
 import { renderProjectMemberInstructions } from '@/core/prompt/projectPrompt';
 import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import { ProviderSettingsCoordinator } from '@/core/providers/ProviderSettingsCoordinator';
 import { ProviderWorkspaceRegistry } from '@/core/providers/ProviderWorkspaceRegistry';
-import { decodeSessionMessage } from '@/core/session-tools/sessionMessageEnvelope';
+import { invokeSessionTool } from '@/core/session-tools/invokeSessionTool';
 import type { ClaudianSettings, Conversation, ConversationMutablePatch } from '@/core/types';
+import type { Profile } from '@/core/types/Profile';
 import type { ChatFeatureHost } from '@/features/chat/ChatFeatureHost';
 import { createClaudianAPI } from '@/features/chat/session-messaging/ClaudianAPI';
 import { SessionMessagingService } from '@/features/chat/session-messaging/SessionMessagingService';
 import type { SessionSignal } from '@/features/chat/sessions/ChatSessionRuntime';
 import { getSessionSettingsSnapshot } from '@/features/chat/sessions/sessionSettings';
+import { setLocale } from '@/i18n/i18n';
 
 interface SignalEntry { readonly sessionId: string; readonly signal: SessionSignal }
 const isProgress = (entry: SignalEntry) => entry.signal.type === 'progress';
@@ -38,6 +45,7 @@ const isInteraction = (interactionId: string, pending: boolean) => (entry: Signa
 
 async function setup(options: {
   providerId?: string;
+  syncedProfiles?: readonly Profile[];
   projects?: ChatFeatureHost['projects'];
   members?: Record<string, string>;
   onTurnEnded?: (id: string) => void;
@@ -65,12 +73,13 @@ async function setup(options: {
   for (const [id, projectId] of Object.entries(options.members ?? {})) {
     records.set(id, { ...(records.get(id) ?? record(id, -2)), projectId });
   }
+  const saveMetadata = vi.fn<ConversationPersistence['saveMetadata']>(async () => undefined);
   const repository = new ConversationRepository({
     providers: ProviderRegistry, providerSettings: ProviderSettingsCoordinator,
     getSettings: () => settings, getVaultPath: () => '/vault', onConversationDeleted: async () => undefined,
     persistence: {
       metadataReader: { revalidate: vi.fn(), load: vi.fn(), scan: vi.fn() },
-      saveMetadata: async () => undefined, deleteCurrentMetadata: async () => undefined, assignMetadataToDevice: async () => undefined,
+      saveMetadata, deleteCurrentMetadata: async () => undefined, assignMetadataToDevice: async () => undefined,
     } as ConversationPersistence,
   });
   repository.replaceAll([...records.values()]);
@@ -102,9 +111,13 @@ async function setup(options: {
   const views = { openDraft: vi.fn(async () => undefined), openSession: vi.fn(async (_id: string, _options: { focus: boolean }) => undefined) };
   const service = new SessionMessagingService({ getHost: () => host, getActiveConversationId: () => 'sender', refreshModelControls });
   onTestFinished(() => service.dispose());
+  const fixture = await createFeatureHostFixture({ app, settings });
   const host = await createChatFeatureHost({
     sessionRuntimes: pool, bindSessionTools: id => service.bindSessionTools(id),
-    app, settings,
+    fixture,
+    profiles: options.syncedProfiles
+      ? new ProfileService(options.syncedProfiles, new ProfileStore(fixture.vault.files), fixture.coordinator)
+      : fixture.host.profiles,
     projects: options.projects ?? createProjectsFake(),
     getConversationSummary: id => repository.getSummary(id),
     withRecoveredModel: (id, accept) => repository.withRecoveredModel(id, accept),
@@ -134,7 +147,7 @@ async function setup(options: {
   });
   settings = host.settings;
   const binding = service.bindSessionTools('sender');
-  return { host, pool, service, binding, records, repository, backend, saves, record, refreshModelControls, settled, signals, nextSignal, views };
+  return { host, pool, service, binding, records, repository, backend, saveMetadata, saves, record, refreshModelControls, settled, signals, nextSignal, views };
 }
 const requestText = (request: ProviderExecutionRequest) => request.input.filter(block => block.type === 'text').map(block => block.text).join('');
 const signal = () => new AbortController().signal;
@@ -146,16 +159,16 @@ const listArgs = (overrides: Partial<{ includeProviders: boolean; limit: number 
 it('lists recent sessions first without creating runtimes, omitting archived records and providers', async () => {
   const h = (await setup());
   expect(await h.binding.port.list(listArgs(), signal())).toEqual({ sessions: [
-    { sessionId: 'recipient', title: 'recipient', provider: 'claude', status: 'idle', active: false },
-    { sessionId: 'sender', title: 'Research', provider: 'claude', status: 'idle', active: true, self: true },
+    { sessionId: 'recipient', lastActivityAt: testTime(), title: 'recipient', provider: 'claude', status: 'idle', active: false },
+    { sessionId: 'sender', lastActivityAt: testTime({ minutes: -1 }), title: 'Research', provider: 'claude', status: 'idle', active: true, self: true },
   ] });
   expect(await h.binding.port.list(listArgs({ limit: 1 }), signal())).toEqual({ sessions: [
-    { sessionId: 'recipient', title: 'recipient', provider: 'claude', status: 'idle', active: false },
+    { sessionId: 'recipient', lastActivityAt: testTime(), title: 'recipient', provider: 'claude', status: 'idle', active: false },
   ], truncated: true });
   // `self` follows the calling binding, independently of the user's active view.
   expect((await h.service.bindSessionTools('recipient').port.list(listArgs(), signal())).sessions).toEqual([
-    { sessionId: 'recipient', title: 'recipient', provider: 'claude', status: 'idle', active: false, self: true },
-    { sessionId: 'sender', title: 'Research', provider: 'claude', status: 'idle', active: true },
+    { sessionId: 'recipient', lastActivityAt: testTime(), title: 'recipient', provider: 'claude', status: 'idle', active: false, self: true },
+    { sessionId: 'sender', lastActivityAt: testTime({ minutes: -1 }), title: 'Research', provider: 'claude', status: 'idle', active: true },
   ]);
   expect(h.pool.getAll()).toHaveLength(0);
   expect(h.backend.sessions).toHaveLength(0);
@@ -169,8 +182,8 @@ describe('project scope', () => {
     const h = (await setup({ members, projects: createProjectsFake([projectRecord({ id: 'project-1' }), projectRecord({ id: 'project-2' })]) }));
     const scoped = await h.binding.port.list({ ...listArgs(), project: true }, signal());
     expect(scoped.sessions).toEqual([
-      { sessionId: 'recipient', title: 'recipient', provider: 'claude', status: 'idle', active: false },
-      { sessionId: 'sender', title: 'Research', provider: 'claude', status: 'idle', active: true, self: true },
+      { sessionId: 'recipient', lastActivityAt: testTime(), title: 'recipient', provider: 'claude', status: 'idle', active: false },
+      { sessionId: 'sender', lastActivityAt: testTime({ minutes: -1 }), title: 'Research', provider: 'claude', status: 'idle', active: true, self: true },
     ]);
     expect(sessionIds(await h.binding.port.list({ ...listArgs(), project: false }, signal()))).toEqual(['recipient', 'sender', 'outsider']);
     expect(sessionIds(await h.binding.port.list(listArgs(), signal()))).toEqual(['recipient', 'sender', 'outsider']);
@@ -184,10 +197,20 @@ describe('project scope', () => {
     await expect(h.binding.port.list({ ...listArgs(), project: true }, signal())).rejects.toThrow('This session is not in a project.');
   });
 
+  it('distinguishes a missing project from an empty project when listing by id', async () => {
+    const projects = createProjectsFake([projectRecord({ id: 'empty' }), projectRecord({ id: 'past', isArchived: true })]);
+    const h = await setup({ projects, members: { recipient: 'deleted' } });
+    const list = (projectId: string) => h.binding.port.list({ ...listArgs(), projectId }, signal());
+    await expect(list('empty')).resolves.toEqual({ sessions: [] });
+    await expect(list('missing')).rejects.toThrow('Unknown project "missing". Available: empty, past');
+    // Deletion leaves the old id on member sessions.
+    await expect(list('deleted')).rejects.toThrow('Unknown project "deleted". Available: empty, past');
+  });
+
   // Creation keeps the id only while the project is live (ConversationRepository project membership tests).
   it('starts a new session in the caller\'s project', async () => {
     const h = (await setup({ members }));
-    await h.binding.port.send({ text: 'Take this over' }, signal());
+    await h.binding.port.create({ text: 'Take this over' }, signal());
     expect(h.host.createConversation).toHaveBeenCalledTimes(1);
     expect(vi.mocked(h.host.createConversation).mock.calls[0][0]?.projectId).toBe('project-1');
   });
@@ -208,7 +231,7 @@ describe('project scope', () => {
   // A turn resolves instructions from its record's project (cold headless recipient test).
   it('starts a new session in a chosen project instead of the caller\'s', async () => {
     const h = (await setup({ members, projects: createProjectsFake([projectRecord({ id: 'project-1' }), projectRecord({ id: 'project-2' })]) }));
-    await h.binding.port.send({ text: 'Draft the post', projectId: 'project-2' }, signal());
+    await h.binding.port.create({ text: 'Draft the post', projectId: 'project-2' }, signal());
     expect(h.host.createConversation).toHaveBeenCalledTimes(1);
     expect(vi.mocked(h.host.createConversation).mock.calls[0][0]?.projectId).toBe('project-2');
   });
@@ -220,7 +243,7 @@ describe('project scope', () => {
     const h = (await setup({ members, projects: createProjectsFake([
       projectRecord({ id: 'project-1' }), projectRecord({ id: 'project-3', isArchived: true }),
     ]) }));
-    await expect(h.binding.port.send({ text: 'Draft the post', projectId }, signal()))
+    await expect(h.binding.port.create({ text: 'Draft the post', projectId }, signal()))
       .rejects.toThrow(`Unknown project "${projectId}". Available: project-1`);
     expect(h.host.createConversation).not.toHaveBeenCalled();
   });
@@ -258,6 +281,9 @@ it('delivers to a cold headless recipient with its current project and caller pr
     instructions: buildSystemPrompt({ vaultPath: '/vault', sessionInstructions: renderProjectMemberInstructions(record), widgets: true }),
   });
   expect(h.backend.latest.config.sessionTools).toBeDefined();
+  expect(h.repository.getSummary('recipient')).toMatchObject({
+    selectedPermissionMode: 'manual', selectedReasoning: 'high', selectedServiceTier: 'default',
+  });
   expect(h.pool.getAttachment('recipient')).toBeNull();
   h.backend.latest.complete();
   await h.pool.get('recipient')!.turns.drain();
@@ -272,7 +298,7 @@ it('keeps FIFO mailbox turns behind queued user input without consuming recovere
     const sending = model.inputController.sendMessage({ content: 'User first' });
     await waitFor(() => expect(h.backend.sessions[0]?.requests).toHaveLength(1));
     await model.inputController.sendMessage({ content: 'User second' });
-    model.composer.restore('main', { content: 'Keep my draft' });
+    runtime.drafts.restore('main', { content: 'Keep my draft' });
     for (const text of ['Mailbox one', 'Mailbox two']) {
       expect(await h.binding.port.send({ sessionId: 'recipient', text }, signal())).toMatchObject({ status: 'queued' });
     }
@@ -288,7 +314,7 @@ it('keeps FIFO mailbox turns behind queued user input without consuming recovere
     expect(decodeSessionMessage(requestText(h.backend.latest.requests[3]))?.text).toBe('Mailbox two');
     h.backend.latest.complete();
     await runtime.turns.drain();
-    expect(model.composer.hasRecovery).toBe(true);
+    expect(runtime.drafts.capture('main').content).toBe('Keep my draft');
   });
 });
 
@@ -328,6 +354,119 @@ it('reads a live session from its runtime, omitting the turn still running', asy
   expect(read.content).toContain('## T1 assistant\nLooks good');
 });
 
+it('reports a definite drop when working directory resolution fails before handoff', async () => {
+  const h = await setup();
+  const runtime = h.pool.ensure({ conversationId: 'recipient', providerId: 'claude', draftModel: null });
+  await runtime.withModel(async model => {
+    await model.ensureExecutionInitialized();
+    vi.spyOn(ProviderRegistry, 'resolveExecutionWorkingDirectory').mockRejectedValueOnce(new Error('Unmappable workspace'));
+    const receipt = await h.binding.port.send({ sessionId: 'recipient', text: 'Never submitted' }, signal());
+    expect(receipt.status).toBe('started');
+    await waitFor(() => expect(h.settled).toEqual(['recipient']));
+    expect(h.backend.latest.requests).toEqual([]);
+    expect(await h.binding.port.listProfiles(signal())).toMatchObject({
+      undeliveredMessages: [{ sessionId: 'recipient', count: 1 }],
+    });
+    expect(model.state.messages).toEqual([]);
+  });
+});
+
+it('checks the captured permission mode at handoff and the new choice for the next message', async () => {
+  const h = await setup();
+  const runtime = h.pool.ensure({ conversationId: 'recipient', providerId: 'claude', draftModel: null });
+  await runtime.withModel(async model => {
+    await model.ensureExecutionInitialized();
+    const native = h.backend.latest;
+    // A live child prevents changing the provider's current mode.
+    native.blocksSessionMessage = mode => mode !== 'manual';
+    vi.spyOn(h.host.executionPersistence, 'assertConversationExecutionAuthority').mockImplementationOnce(async () => {
+      await h.host.updateConversation('recipient', { selectedPermissionMode: 'yolo' });
+    });
+    await h.binding.port.send({ sessionId: 'recipient', text: 'In preparation' }, signal());
+    await waitFor(() => expect(native.requests).toHaveLength(1));
+    expect(native.requests[0].configuration.permissionMode).toBe('manual');
+    native.complete();
+    await runtime.turns.drain();
+
+    const next = await h.binding.port.send({ sessionId: 'recipient', text: 'New choice' }, signal());
+    expect(next.status).toBe('queued');
+    native.blocksSessionMessage = () => false;
+    native.emitSessionEvent({ type: 'session_state_changed', snapshot: native.getSnapshot() });
+    await waitFor(() => expect(native.requests).toHaveLength(2));
+    expect(native.requests[1].configuration.permissionMode).toBe('yolo');
+    native.complete();
+    await runtime.turns.drain();
+  });
+});
+
+it('yields to user input arriving during mailbox preparation and retries the message once', async () => {
+  const h = await setup();
+  const runtime = h.pool.ensure({ conversationId: 'recipient', providerId: 'claude', draftModel: null });
+  await runtime.withModel(async model => {
+    vi.spyOn(h.host.executionPersistence, 'assertConversationExecutionAuthority').mockImplementationOnce(async () => {
+      await model.inputController.sendMessage({ content: 'User priority' });
+    });
+    await h.binding.port.send({ sessionId: 'recipient', text: 'Mailbox' }, signal());
+    await waitFor(() => expect(h.backend.latest.requests).toHaveLength(1));
+    const native = h.backend.latest;
+    expect(requestText(native.requests[0])).toBe('User priority');
+    native.complete();
+    await waitFor(() => expect(native.requests).toHaveLength(2));
+    expect(decodeSessionMessage(requestText(native.requests[1]))?.text).toBe('Mailbox');
+    native.complete();
+    await runtime.turns.drain();
+    expect(runtime.mailbox!.hasPending).toBe(false);
+    expect(await h.binding.port.listProfiles(signal())).not.toHaveProperty('undeliveredMessages');
+  });
+});
+
+it('does not report a prompt as dropped when Stop beats the provider acknowledgement', async () => {
+  const h = await setup();
+  const runtime = h.pool.ensure({ conversationId: 'recipient', providerId: 'claude', draftModel: null });
+  await runtime.withModel(async model => {
+    await model.ensureExecutionInitialized();
+    const native = h.backend.latest;
+    native.confirmOnExecute = false;
+    const first = h.backend.nextRequest(() => true);
+    await h.binding.port.send({ sessionId: 'recipient', text: 'Unconfirmed' }, signal());
+    await first;
+    runtime.cancelTurn('user');
+    await runtime.turns.drain();
+    expect(await h.binding.port.listProfiles(signal())).not.toHaveProperty('undeliveredMessages');
+    expect(native.requests).toHaveLength(1);
+  });
+});
+
+it('holds an interrupt until background Stop finishes and delivers it ahead of later messages', async () => {
+  const h = await setup();
+  const runtime = h.pool.ensure({ conversationId: 'recipient', providerId: 'claude', draftModel: null });
+  await runtime.withModel(async model => {
+    await model.ensureExecutionInitialized();
+    const native = h.backend.latest;
+    let stopping = false;
+    native.hasBackgroundWork = () => true;
+    native.blocksSessionMessage = () => stopping;
+    const changed = () => native.emitSessionEvent({ type: 'session_state_changed', snapshot: native.getSnapshot() });
+    changed();
+    vi.spyOn(native, 'cancel').mockImplementationOnce(() => { stopping = true; changed(); });
+    const first = h.backend.nextRequest(() => true);
+    const interrupt = await h.binding.port.send({ sessionId: 'recipient', text: 'Replacement', mode: 'interrupt' }, signal());
+    expect(interrupt.status).toBe('interrupted');
+    expect(stopping).toBe(true);
+    expect(runtime.mailbox!.hasPending).toBe(true);
+    await h.binding.port.send({ sessionId: 'recipient', text: 'Later' }, signal());
+    expect(native.requests).toHaveLength(0);
+    stopping = false;
+    changed();
+    expect(decodeSessionMessage(requestText(await first))?.text).toBe('Replacement');
+    const next = h.backend.nextRequest(() => true);
+    native.complete();
+    expect(decodeSessionMessage(requestText(await next))?.text).toBe('Later');
+    native.complete();
+    await runtime.turns.drain();
+  });
+});
+
 it('interrupts a running recipient, delivers the interrupting message next and keeps other queued messages', async () => {
   const h = (await setup());
   await h.binding.port.send({ sessionId: 'recipient', text: 'Long task' }, signal());
@@ -358,10 +497,26 @@ it('stops without a message, returning the user\'s queued input to the composer'
     await runtime.turns.drain();
     // Stopped like the user's Stop: the queued follow-up does not run; it is held for the composer.
     expect(h.backend.latest.requests).toHaveLength(1);
-    expect(model.composer.hasRecovery).toBe(true);
+    expect(runtime.drafts.capture('main').content).toBe('User follow-up');
   });
   expect(await h.binding.port.send({ sessionId: 'recipient', mode: 'interrupt' }, signal())).toMatchObject({ status: 'idle' });
   expect(h.backend.latest.cancelCalls).toBe(1);
+});
+
+it('leaves the recipient running when an interrupt is cancelled as its recipient resolves', async () => {
+  const h = await setup();
+  await h.binding.port.send({ sessionId: 'recipient', text: 'Long task' }, signal());
+  await waitFor(() => expect(h.backend.sessions[0]?.requests).toHaveLength(1));
+  const cancellation = new AbortController();
+  const summary = h.host.getConversationSummary.bind(h.host);
+  vi.spyOn(h.host, 'getConversationSummary').mockImplementation(id => {
+    if (id === 'recipient') cancellation.abort();
+    return summary(id);
+  });
+  await expect(h.binding.port.send({ sessionId: 'recipient', mode: 'interrupt' }, cancellation.signal)).rejects.toThrow();
+  expect(h.backend.latest.cancelCalls).toBe(0);
+  h.backend.latest.complete();
+  await h.pool.get('recipient')!.turns.drain();
 });
 
 it('steers into a running turn with a sender line, and queues when the recipient cannot take a steer', async () => {
@@ -388,7 +543,7 @@ it('steers into a running turn with a sender line, and queues when the recipient
   native.complete();
   await waitFor(() => expect(native.requests).toHaveLength(2));
   expect(decodeSessionMessage(requestText(native.requests[1]))?.text).toBe('Refused steer');
-  expect(model.composer.hasRecovery).toBe(false);
+  expect(h.pool.get('recipient')!.drafts.isEmpty).toBe(true);
   native.complete();
   await h.pool.get('recipient')!.turns.drain();
 });
@@ -452,24 +607,178 @@ it.each([
     /^Model claude-code\/claude-haiku-4-5 for claude has no reasoning control\.$/],
 ])('rejects %s before creating a shell, listing the valid options', async (_label, choice, error) => {
   const h = (await setup());
-  await expect(h.binding.port.send({ text: 'Hello', ...choice }, signal())).rejects.toThrow(error);
+  await expect(h.binding.port.create({ text: 'Hello', ...choice }, signal())).rejects.toThrow(error);
   expect(h.host.createConversation).not.toHaveBeenCalled();
 });
 
-it('applies an explicit model and reasoning to the new session before its first turn', async () => {
-  const h = (await setup());
-  expect(await h.binding.port.send({ text: 'New task', provider: 'claude', model: 'claude-sonnet-4-5', reasoning: 'low' }, signal()))
-    .toEqual({ sessionId: 'created', title: 'created', provider: 'claude', status: 'started' });
-  expect(h.host.createConversation).toHaveBeenCalledWith({
-    onIdAllocated: expect.any(Function),
-    providerId: 'claude', selectedModel: 'claude-code/claude-sonnet-4-5', origin: { kind: 'session-tool', conversationId: 'sender' },
+it('filters archived sessions by project and title before paging, with no upper limit', async () => {
+  const h = await setup({
+    members: { archived: 'other', recipient: 'other' },
+    projects: createProjectsFake([projectRecord({ id: 'other', isArchived: true })]),
   });
+  const options = { projectId: 'other', includeArchived: true, query: ' CH ', limit: 300 };
+  const result = await invokeSessionTool('claudian_list_destinations', options, { port: h.binding.port, signal: signal(), toolPolicy: { kind: 'provider-default' } });
+  expect(JSON.parse(result.text).sessions).toEqual([expect.objectContaining({
+    sessionId: 'archived', archived: true, lastActivityAt: testTime({ minutes: 1 }),
+  })]);
+  const api = createReadingClaudianAPI(h.service);
+  expect(await api.listSessions(options)).toEqual(JSON.parse(result.text));
+  await expect(api.listSessions({ projectId: 'missing' })).rejects.toThrow(/Unknown project/);
+  await expect(api.listSessions({ projectId: ' ' })).rejects.toThrow(/projectId/);
+  await expect(api.listSessions({ query: 1 as unknown as string })).rejects.toThrow(/query/);
+  await expect(api.listSessions({ includeArchived: 'no' as unknown as boolean })).rejects.toThrow(/includeArchived/);
+});
+
+it('returns 50 matches by default and can return more than 200 through the plugin API', async () => {
+  const members = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`note-${i}`, 'notes']));
+  const h = await setup({ members, projects: createProjectsFake([projectRecord({ id: 'notes' })]) });
+  const api = createReadingClaudianAPI(h.service);
+  const recent = await api.listSessions();
+  expect(recent.sessions).toHaveLength(50);
+  expect(recent.truncated).toBe(true);
+  const all = await api.listSessions({ projectId: 'notes', limit: 201 });
+  expect(all.sessions).toHaveLength(201);
+  expect(all.truncated).toBeUndefined();
+});
+
+it('marks every synced duplicate unavailable and excludes them from usable names', async () => {
+  const profile = {
+    description: '', prompt: '', providerId: 'claude', model: 'claude-sonnet-4-5', reasoning: 'low', permissionMode: 'normal',
+  };
+  const h = await setup({ syncedProfiles: [
+    { ...profile, id: 'first', name: 'Writer' },
+    { ...profile, id: 'second', name: 'WRITER' },
+    { ...profile, id: 'third', name: 'Editor' },
+  ] });
+  const { profiles } = await h.binding.port.listProfiles(signal());
+  const reason = /several profiles share.*ask the user to rename one/i;
+  expect(profiles).toHaveLength(3);
+  for (const name of ['Writer', 'WRITER']) {
+    expect(profiles.find(item => item.name === name)?.unavailable).toMatch(reason);
+  }
+  const api = createClaudianAPI(h.service, h.views, () => h.host.settings);
+  const error = /several profiles share.*ask the user to rename one.*Available: Editor$/i;
+  const options = { profile: 'writer', text: 'Check' };
+  await expect(h.binding.port.create(options, signal())).rejects.toThrow(error);
+  await expect(api.createSession(options)).rejects.toThrow(error);
+  await expect(api.openDraft(options)).rejects.toThrow(error);
+  expect(h.views.openDraft).not.toHaveBeenCalled();
+  expect(h.host.createConversation).not.toHaveBeenCalled();
+});
+
+async function setupReviewer() {
+  const h = await setup();
+  await h.host.mutateSettings(settings => { settings.lastSelectedChatModel = { providerId: 'claude', model: 'claude-haiku-4-5' }; });
+  setLocale('zh-CN');
+  onTestFinished(() => { setLocale('en'); });
+  const setupOptions = { model: 'claude-code/claude-sonnet-4-5', reasoning: 'low', permissionMode: 'yolo' };
+  const profile = await h.host.profiles.save({
+    name: 'Reviewer', description: 'Reviews notes', prompt: 'Private review rules', providerId: 'claude', ...setupOptions,
+  });
+  return { h, profile, setupOptions };
+}
+
+it('lists public profile choices and rejects unusable names before opening a draft or starting a session', async () => {
+  const { h, profile, setupOptions } = await setupReviewer();
+  const pi = modelCatalogCases.find(entry => entry.id === 'pi')!;
+  await h.host.mutateSettings(settings => { pi.populate(settings); });
+  await h.host.profiles.save({ ...profile, id: undefined, name: 'Retired', model: 'gone' });
+  await h.host.profiles.save({ ...profile, id: undefined, name: 'Disabled', providerId: 'codex', model: 'gpt' });
+  await h.host.profiles.save({ ...profile, id: undefined, name: 'Writer', providerId: 'pi', model: pi.selected, reasoning: 'high', permissionMode: null });
+  const invoke = (name: string, args: object) => invokeSessionTool(name, args, {
+    port: h.binding.port, signal: signal(), toolPolicy: { kind: 'provider-default' },
+  });
+  const list = await invoke('claudian_list_profiles', {});
+  expect(list.isError).toBe(false);
+  expect(JSON.parse(list.text)).toEqual({ profiles: [
+    { name: 'Disabled', description: 'Reviews notes', provider: 'codex', ...setupOptions, model: 'gpt', unavailable: 'Provider "codex" is disabled.' },
+    { name: 'Retired', description: 'Reviews notes', provider: 'claude', ...setupOptions, model: 'gone', unavailable: 'Model "gone" is unavailable.' },
+    { name: 'Reviewer', description: 'Reviews notes', provider: 'claude', ...setupOptions },
+    { name: 'Writer', description: 'Reviews notes', provider: 'pi', model: pi.selected, reasoning: 'high', permissionMode: null },
+  ] });
+  const client = createReadingClaudianAPI(h.service);
+  const byName = JSON.parse(list.text).profiles;
+  expect(await client.listProfiles()).toEqual(byName);
+  // Agents see the user's own order; the plugin API documents name order.
+  await h.host.profiles.move(profile.id, { offset: -1 });
+  const reordered = JSON.parse((await invoke('claudian_list_profiles', {})).text).profiles;
+  expect(reordered.map((item: { name: string }) => item.name)).toEqual(['Disabled', 'Reviewer', 'Retired', 'Writer']);
+  expect(await client.listProfiles()).toEqual(byName);
+  const api = createClaudianAPI(h.service, h.views, () => h.host.settings);
+  for (const [name, error] of [
+    ['unknown', /Unknown profile "unknown".*Available: Reviewer, Writer$/],
+    ['Retired', /Model "gone" is unavailable.*Available: Reviewer, Writer$/],
+    ['Disabled', /Provider "codex" is disabled.*Available: Reviewer, Writer$/],
+  ] as const) {
+    expect(await invoke('claudian_create_session', { profile: name, text: 'Check' })).toMatchObject({
+      isError: true, text: expect.stringMatching(error),
+    });
+    await expect(api.createSession({ profile: name, text: 'Check' })).rejects.toThrow(error);
+    await expect(api.openDraft({ profile: name })).rejects.toThrow(error);
+  }
+  expect(h.views.openDraft).not.toHaveBeenCalled();
+  expect(h.host.createConversation).not.toHaveBeenCalled();
+});
+
+it.each(['tool', 'plugin'])('applies the profile in the first write and turn through the %s', async route => {
+  const { h, profile, setupOptions } = await setupReviewer();
+  vi.mocked(h.host.createConversation).mockImplementation(options => h.repository.create(options));
+  const defaults = structuredClone(h.host.settings);
+  const first = h.backend.nextRequest(() => true);
+  const options = { profile: 'REVIEWER', text: 'Check' };
+  const createFromTool = async () => {
+    const result = await invokeSessionTool('claudian_create_session', options, {
+      port: h.binding.port, signal: signal(), toolPolicy: { kind: 'provider-default' },
+    });
+    expect(result.isError).toBe(false);
+    return JSON.parse(result.text);
+  };
+  const { sessionId, status } = route === 'tool'
+    ? await createFromTool()
+    : await createClaudianAPI(h.service, h.views, () => h.host.settings).createSession(options);
+  expect(status).toBe('started');
+  const saved = h.saveMetadata.mock.calls[0][0];
+  expect(saved).toMatchObject({
+    id: sessionId, selectedModel: setupOptions.model, selectedReasoning: 'low', selectedPermissionMode: 'yolo', profileId: profile.id,
+  });
+  expect(saved.origin).toEqual(route === 'tool' ? { kind: 'session-tool', conversationId: 'sender' } : undefined);
+  const request = await first;
+  h.backend.latest.complete();
+  await h.pool.get(sessionId)!.turns.drain();
+  expect(request.configuration).toMatchObject({ ...setupOptions, systemInstructions: { instructions: expect.stringContaining(profile.prompt) } });
+  expect(h.backend.sessions[0].requests).toHaveLength(1);
+  expect(requestText(request)).toMatch(route === 'plugin' ? /^Check$/ : /Check/);
+  expect(h.host.settings).toEqual(defaults);
+});
+
+it.each([
+  { tool: 'claudian_create_session', reasoning: 'low', expected: 'low' },
+  { tool: 'claudian_create_session', reasoning: undefined, expected: 'medium' },
+  { tool: 'claudian_send_message', reasoning: 'low', expected: 'low' },
+])('$tool starts a session with the explicit model and $expected effort when High is unavailable', async ({ tool, reasoning, expected }) => {
+  const h = await setup();
+  await h.host.mutateSettings(settings => {
+    settings.providerConfigs.claude = claudeCatalogFixture(['claude-sonnet-4-5'], ['low', 'medium']);
+  });
+  const { providers } = await h.binding.port.list(listArgs({ includeProviders: true }), signal());
+  expect(providers?.[0].models[0].reasoning).toEqual({ options: ['low', 'medium'], default: 'medium' });
+  vi.mocked(h.host.createConversation).mockImplementation(options => h.repository.create(options));
+  const result = await invokeSessionTool(tool, {
+    text: 'New task', provider: 'claude', model: 'claude-sonnet-4-5', ...(reasoning && { reasoning }),
+  }, { port: h.binding.port, signal: signal(), toolPolicy: { kind: 'provider-default' } });
+  expect(result.isError).toBe(false);
+  const { sessionId, status, provider, title } = JSON.parse(result.text);
+  expect({ status, provider, title }).toEqual({ status: 'started', provider: 'claude', title: h.repository.getSummary(sessionId)?.title });
+  expect(h.repository.getSummary(sessionId)).toMatchObject({
+    selectedModel: 'claude-code/claude-sonnet-4-5', selectedReasoning: expected,
+  });
+  expect(h.repository.getMetadataSync(sessionId)?.origin).toEqual({ kind: 'session-tool', conversationId: 'sender' });
   await waitFor(() => expect(h.backend.sessions[0]?.requests).toHaveLength(1));
-  expect(modelChoice(h.backend.latest.requests[0])).toEqual({ model: 'claude-code/claude-sonnet-4-5', reasoning: 'low' });
+  expect(modelChoice(h.backend.latest.requests[0])).toEqual({ model: 'claude-code/claude-sonnet-4-5', reasoning: expected });
   // The session-owned choice does not rewrite the user's saved effort.
   expect(h.host.settings.effortLevel).toBe('high');
   h.backend.latest.complete();
-  await h.pool.get('created')!.turns.drain();
+  await h.pool.get(sessionId)!.turns.drain();
 });
 
 it.each(['tool', 'plugin'])('keeps a published %s shell on cancellation and joins creation during shutdown', async route => {
@@ -481,7 +790,7 @@ it.each(['tool', 'plugin'])('keeps a published %s shell on cancellation and join
     return completion.promise;
   });
   const sending = route === 'tool'
-    ? h.binding.port.send({ text: 'Hello' }, signal())
+    ? h.binding.port.create({ text: 'Hello' }, signal())
     : createClaudianAPI(h.service, h.views, () => h.host.settings).createSession({ text: 'Hello' });
   const rejected = sending.catch(error => error as unknown);
   await waitFor(() => expect(h.host.createConversation).toHaveBeenCalled());
@@ -512,7 +821,25 @@ it('revokes released caller bindings without cancelling an already admitted reci
   await h.pool.get('recipient')!.turns.drain();
 });
 
-it('defers a message when native background work starts during preparation, then resumes once', async () => {
+it('starts a message while a child scope remains open between turns', async () => {
+  const h = await setup();
+  const runtime = h.pool.ensure({ conversationId: 'recipient', providerId: 'claude', draftModel: null });
+  await runtime.withModel(async model => {
+    await model.ensureExecutionInitialized();
+    const native = h.backend.latest;
+    native.emitBackgroundEvent({ type: 'background_turn_started', subagentId: 'child' }, 'child-turn');
+    const first = h.backend.nextRequest(() => true);
+    const receipt = await h.binding.port.send({ sessionId: 'recipient', text: 'Between turns' }, signal());
+    expect(receipt.status).toBe('started');
+    expect(decodeSessionMessage(requestText(await first))?.text).toBe('Between turns');
+    native.complete();
+    await runtime.turns.drain();
+    expect(runtime.hasBackgroundWork).toBe(true);
+    native.emitBackgroundEvent({ type: 'background_turn_completed', reason: 'completed' }, 'child-turn');
+  });
+});
+
+it('defers a message during an automatic reply and resumes once even if a native child is still running', async () => {
   const h = (await setup());
   const preparing = deferred<void>();
   vi.spyOn(h.host.executionPersistence, 'assertConversationExecutionAuthority').mockImplementationOnce(() => preparing.promise);
@@ -527,6 +854,7 @@ it('defers a message when native background work starts during preparation, then
   expect(native.requests).toHaveLength(0);
   expect(runtime.mailbox!.hasPending).toBe(true);
   expect((await h.binding.port.list(listArgs(), signal())).sessions.find(item => item.sessionId === 'recipient')?.status).toBe('running');
+  native.hasBackgroundWork = () => true;
   native.emitBackgroundEvent({ type: 'background_turn_completed', reason: 'provider-ended' });
   await waitFor(() => expect(native.requests).toHaveLength(1));
   native.complete();
@@ -537,10 +865,10 @@ it('defers a message when native background work starts during preparation, then
 it('creates a headless session using the selected default without mutating the future-tab seed', async () => {
   const h = (await setup());
   const seed = structuredClone(h.host.settings.lastSelectedChatModel);
-  expect(await h.binding.port.send({ text: 'New task' }, signal())).toEqual({ sessionId: 'created', title: 'created', provider: 'claude', status: 'started' });
+  expect(await h.binding.port.create({ text: 'New task' }, signal())).toEqual({ sessionId: 'created', title: 'created', provider: 'claude', status: 'started' });
   expect(h.host.createConversation).toHaveBeenCalledWith({
     onIdAllocated: expect.any(Function),
-    providerId: 'claude', selectedModel: 'claude-code/claude-sonnet-4-5', origin: { kind: 'session-tool', conversationId: 'sender' },
+    providerId: 'claude', selectedModel: 'claude-code/claude-sonnet-4-5', selectedReasoning: 'high', origin: { kind: 'session-tool', conversationId: 'sender' },
   });
   expect(h.host.settings.lastSelectedChatModel).toEqual(seed);
   expect(h.pool.getAttachment('created')).toBeNull();
@@ -659,11 +987,25 @@ it('applies no switch when the call is cancelled before admission', async () => 
 });
 
 describe('outside-client API', () => {
-  it('discovers current session options without actions or a caller-specific project marker', async () => {
+  it.each([
+    [{ profile: ' ' }, /profile.*non-empty/],
+    [{ profile: 42 as unknown as string }, /profile.*non-empty/],
+    [{ profile: 'Writer', provider: 'claude' }, /profile.*cannot be combined/],
+    [{ profile: 'Writer', model: 'claude-sonnet-4-5' }, /profile.*cannot be combined/],
+    [{ profile: 'Writer', reasoning: 'low' }, /profile.*cannot be combined/],
+  ] as const)('rejects invalid profile options %j before creating or focusing anything', async (options, error) => {
+    const h = await setup();
+    const api = createClaudianAPI(h.service, h.views, () => h.host.settings);
+    await expect(api.openDraft(options)).rejects.toThrow(error);
+    await expect(api.createSession({ ...options, text: 'Check' })).rejects.toThrow(error);
+    expect(h.views.openDraft).not.toHaveBeenCalled();
+    expect(h.host.createConversation).not.toHaveBeenCalled();
+  });
+
+  it('discovers current session options without a caller-specific project marker', async () => {
     const projects = createProjectsFake([projectRecord({ id: 'p', name: 'Notes' }), projectRecord({ id: 'old', isArchived: true })]);
     const h = await setup({ members: { sender: 'p' }, projects });
     const api = createClaudianAPI(h.service, h.views, () => h.host.settings);
-    await h.host.mutateSettings(settings => { settings.allowPluginAPIActions = false; });
     expect(await api.listSessionOptions()).toEqual({
       providers: [{ provider: 'claude', default: true, models: [
         { id: 'claude-code/claude-sonnet-4-5', default: true, reasoning: { options: ['low', 'high'], default: 'high' } },
@@ -694,6 +1036,34 @@ describe('outside-client API', () => {
     expect(h.host.createConversation).not.toHaveBeenCalled();
   });
 
+  it('saves the OpenCode effort on the first API turn after discovery', async () => {
+    const h = await setup({ providerId: 'opencode' });
+    const api = createClaudianAPI(h.service, h.views, () => h.host.settings);
+    ProviderWorkspaceRegistry.register('opencode', { initialize: async () => ({}) });
+    vi.mocked(h.host.createConversation).mockImplementation(options => h.repository.create(options));
+    const entry = modelCatalogCases.find(candidate => candidate.id === 'opencode')!;
+    await h.host.mutateSettings(settings => entry.populate(settings));
+    const first = h.backend.nextRequest(() => true);
+    const { sessionId } = await api.createSession({ provider: 'opencode', model: entry.selected, text: 'Start' });
+    expect((await first).configuration.reasoning).toBeNull();
+    h.backend.latest.complete();
+    await h.pool.get(sessionId)!.turns.drain();
+    expect(h.repository.getSummary(sessionId)?.selectedReasoning).toBeUndefined();
+    expect(h.saves.filter(patch => 'selectedReasoning' in patch)).toHaveLength(0);
+
+    await h.host.mutateSettings(settings => {
+      settings.providerConfigs.opencode!.thinkingOptionsByModel = {
+        'anthropic/selected': [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }],
+      };
+    });
+    const next = h.backend.nextRequest(() => true);
+    await api.send(sessionId, { text: 'Continue' });
+    expect((await next).configuration.reasoning).toBe('high');
+    h.backend.latest.complete();
+    await h.pool.get(sessionId)!.turns.drain();
+    expect(h.repository.getSummary(sessionId)?.selectedReasoning).toBe('high');
+  });
+
   it.each(['codex', 'opencode'] as const)('submits the supported %s default with omitted and explicit reasoning', async provider => {
     const h = await setup({ providerId: provider });
     const api = createClaudianAPI(h.service, h.views, () => h.host.settings);
@@ -717,6 +1087,7 @@ describe('outside-client API', () => {
       const first = h.backend.nextRequest(() => true);
       const { sessionId } = await api.createSession({ text: 'Start', provider, model: model.id, reasoning });
       expect.soft(modelChoice(await first)).toEqual({ model: model.id, reasoning: 'medium' });
+      expect(h.repository.getSummary(sessionId)?.selectedReasoning).toBe('medium');
       h.backend.latest.complete();
       await h.pool.get(sessionId)!.turns.drain();
     }
@@ -749,7 +1120,7 @@ describe('outside-client API', () => {
     options.text = 'Next prompt';
     expect(await starting).toEqual({ sessionId: 'created', status: 'started' });
     expect(h.host.createConversation).toHaveBeenCalledWith({
-      onIdAllocated: expect.any(Function), providerId: 'claude', selectedModel: 'claude-code/claude-sonnet-4-5',
+      onIdAllocated: expect.any(Function), providerId: 'claude', selectedModel: 'claude-code/claude-sonnet-4-5', selectedReasoning: 'high',
     });
     expect(requestText(await first)).toBe('Start here');
     expect(h.views.openSession).not.toHaveBeenCalled();
@@ -835,6 +1206,19 @@ describe('outside-client API', () => {
     expect(prompt.sessionMessage).toBeUndefined();
   });
 
+  it('tells the user when a queued plugin message is dropped', async () => {
+    const h = await setup();
+    const api = createClaudianAPI(h.service, h.views, () => h.host.settings);
+    await api.send('recipient', { text: 'Running' });
+    await waitFor(() => expect(h.backend.sessions[0]?.requests).toHaveLength(1));
+    expect(await api.send('recipient', { text: 'Waiting' })).toBe('queued');
+    vi.mocked(Notice).mockClear();
+    const runtime = h.pool.get('recipient')!;
+    runtime.cancelTurn('user');
+    expect(vi.mocked(Notice).mock.calls).toEqual([['A message from another plugin could not be delivered.']]);
+    await runtime.turns.drain();
+  });
+
   it('ends a started turn even if it rolls back before provider handoff', async () => {
     const h = await setup();
     const api = createClaudianAPI(h.service, h.views, () => h.host.settings);
@@ -859,7 +1243,12 @@ describe('outside-client API', () => {
     });
   });
 
-  it.each([false, true])('waits for a main subagent and ends every completed turn (queued follow-up %s)', async queued => {
+  it.each([
+    { followUp: 'none', turns: 1 },
+    { followUp: 'user', turns: 2 },
+    { followUp: 'mailbox during turn', turns: 2, status: 'queued' },
+    { followUp: 'mailbox between turns', turns: 2, status: 'started' },
+  ])('defers turn-ended events while a subagent runs and accepts input (follow-up $followUp)', async ({ followUp, turns, status }) => {
     const h = await setup();
     const runtime = h.pool.ensure({ conversationId: 'recipient', providerId: 'claude', draftModel: null });
     await runtime.withModel(async model => {
@@ -876,13 +1265,19 @@ describe('outside-client API', () => {
         type: 'tool_completed', toolCallId: 'task', toolScope: { kind: 'main' }, content: 'Launched',
         providerPayload: { rawOutput: { isAsync: true, status: 'async_launched', agentId: 'agent' } },
       });
-      const next = queued ? h.backend.nextRequest(() => true) : null;
-      if (queued) await model.inputController.sendMessage({ content: 'Follow up' });
+      if (followUp === 'user') await model.inputController.sendMessage({ content: 'Follow up' });
+      const send = () => h.binding.port.send({ sessionId: 'recipient', text: 'Follow up' }, signal());
+      let receipt;
+      if (followUp === 'mailbox during turn') receipt = await send();
       native.complete();
       await sending;
-      if (next) {
-        await next;
-        h.backend.latest.complete();
+      if (followUp === 'mailbox between turns') receipt = await send();
+      expect(receipt?.status).toBe(status);
+      await waitFor(() => expect(native.requests).toHaveLength(turns));
+      const incoming = native.requests.slice(1).map(request => decodeSessionMessage(requestText(request))?.text);
+      expect(incoming.filter(Boolean)).toEqual(status ? ['Follow up'] : []);
+      if (turns === 2) {
+        native.complete();
         await runtime.turns.drain();
       }
       expect(runtime.isMainWorking).toBe(true);
@@ -893,7 +1288,7 @@ describe('outside-client API', () => {
       });
       await runtime.awaitBackgroundWork();
       expect(runtime.isMainWorking).toBe(false);
-      expect(h.settled).toEqual(queued ? ['recipient', 'recipient'] : ['recipient']);
+      expect(h.settled).toEqual(Array(turns).fill('recipient'));
     });
   });
 
@@ -1065,13 +1460,13 @@ describe('outside-client API', () => {
     const h = await setup();
     const api = createClaudianAPI(h.service, h.views, () => h.host.settings);
     expect(await api.listSessions()).toEqual({ sessions: [
-      { sessionId: 'recipient', title: 'recipient', provider: 'claude', status: 'idle', active: false },
-      { sessionId: 'sender', title: 'Research', provider: 'claude', status: 'idle', active: true },
+      { sessionId: 'recipient', lastActivityAt: testTime(), title: 'recipient', provider: 'claude', status: 'idle', active: false },
+      { sessionId: 'sender', lastActivityAt: testTime({ minutes: -1 }), title: 'Research', provider: 'claude', status: 'idle', active: true },
     ] });
     expect(await api.listSessions({ limit: 1 })).toEqual({ sessions: [
-      { sessionId: 'recipient', title: 'recipient', provider: 'claude', status: 'idle', active: false },
+      { sessionId: 'recipient', lastActivityAt: testTime(), title: 'recipient', provider: 'claude', status: 'idle', active: false },
     ], truncated: true });
-    await expect(api.listSessions({ limit: 0 })).rejects.toThrow('"limit" must be an integer from 1 to 200.');
+    await expect(api.listSessions({ limit: 0 })).rejects.toThrow('"limit" must be a positive integer.');
     const { native } = await startTurn(h);
     expect((await api.listSessions()).sessions[0]).toMatchObject({ sessionId: 'recipient', status: 'running' });
     const requested = h.nextSignal(isInteraction('q', true));
@@ -1143,7 +1538,7 @@ describe('outside-client API', () => {
     expect(h.views.openSession).not.toHaveBeenCalled();
   });
 
-  it('refuses acting members while plugin API actions are turned off, keeping reads available', async () => {
+  it('refuses every call while the plugin API is turned off, then follows the setting', async () => {
     const h = await setup();
     const { api, native, port } = await startTurn(h);
     const requested = h.nextSignal(isInteraction('approve', true));
@@ -1159,23 +1554,29 @@ describe('outside-client API', () => {
     const answer = { [pending.questions[0].id ?? pending.questions[0].question]: allow.value };
 
     await h.host.mutateSettings(settings => { settings.allowPluginAPIActions = false; });
-    const refusal = 'Other plugins are not allowed to act through the Claudian API';
+    const refusal = 'Other plugins are not allowed to use the Claudian API';
     await expect(api.send('recipient', { text: 'Also delete the notes', mode: 'steer' })).rejects.toThrow(refusal);
     await expect(api.send('sender', { text: 'Start something else' })).rejects.toThrow(refusal);
     await expect(api.send('recipient', { mode: 'interrupt' })).rejects.toThrow(refusal);
     await expect(api.answerInteraction('recipient', 'approve', answer)).rejects.toThrow(refusal);
     await expect(api.openSession('recipient')).rejects.toThrow(refusal);
     await expect(api.createSession({ text: 'Start another session' })).rejects.toThrow(refusal);
+    await expect(api.createSession({ text: 'Check', profile: 'Writer' })).rejects.toThrow(refusal);
+    await expect(api.openDraft({ profile: 'Writer' })).rejects.toThrow(refusal);
     expect(h.host.createConversation).not.toHaveBeenCalled();
     expect(native.cancelCalls).toBe(0);
     expect(h.pool.get('sender')).toBeNull();
     expect(h.views.openSession).not.toHaveBeenCalled();
-    expect(api.getPendingInteractions('recipient')).toEqual([pending]);
-    expect(api.getActiveSessionId()).toBe('sender');
-    expect((await api.listSessions()).sessions.find(session => session.sessionId === 'recipient')?.status).toBe('awaiting-user');
+    expect(() => api.getActiveSessionId()).toThrow(refusal);
+    expect(() => api.getPendingInteractions('recipient')).toThrow(refusal);
+    await expect(api.listSessions()).rejects.toThrow(refusal);
+    await expect(api.listProfiles()).rejects.toThrow(refusal);
+    await expect(api.listSessionOptions()).rejects.toThrow(refusal);
+    await expect(api.read('recipient')).rejects.toThrow(refusal);
 
     // The same API object follows the setting without a reload.
     await h.host.mutateSettings(settings => { settings.allowPluginAPIActions = true; });
+    expect(api.getPendingInteractions('recipient')).toEqual([pending]);
     await api.answerInteraction('recipient', 'approve', answer);
     expect(await approval).toEqual({ interactionId: 'approve', value: allow.value });
     native.complete();

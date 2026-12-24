@@ -133,6 +133,7 @@ export interface ClaudianSettings {
   showTabTitlesByDefault: boolean;
   /** Chat text size as a percentage of the note font size. */
   chatFontScale: number;
+  colorBlindFriendlyColors: boolean;
 
   // Content settings
   excludedTags: string[];
@@ -177,6 +178,8 @@ export interface ClaudianSettings {
   enableZenMode: boolean;
   /** Null keeps the zen panel docked. */
   zenModePosition: ZenModePosition | null;
+  /** Null keeps the stylesheet's default zen history height. */
+  zenModeHistoryHeight: number | null;
   enableDualPane: boolean;
   dualPaneSide: DualPaneSide;
   restoreTabsOnStartup: boolean;
@@ -194,6 +197,8 @@ export interface ClaudianSettings {
    * newest first.
    */
   projectOrder?: string[];
+  /** Profile ids in the user's dragged order. Profiles missing from it follow, by name. */
+  profileOrder?: string[];
   /** Project folders expanded in the session sidebar and compact history. */
   expandedProjectIds?: string[];
   pinnedLinkedContentPaths?: string[];

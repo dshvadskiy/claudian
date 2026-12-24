@@ -17,6 +17,7 @@ export interface MentionSourceCallbacks {
 }
 
 export interface MentionSourceOptions {
+  readonly getProfileItems?: () => readonly ComposerDropdownValueItem[];
   readonly getSessionItems?: () => readonly SessionMentionItem[];
   readonly formatVaultFileMention?: (path: string) => string;
 }
@@ -148,7 +149,18 @@ export class MentionSource implements ComposerDropdownSource {
     signal: AbortSignal,
   ): readonly ComposerDropdownValueItem[] {
     if (signal.aborted) throw new DOMException('Mention lookup was cancelled.', 'AbortError');
-    return this.#vaultItems(match.query.toLocaleLowerCase(), this.options.getSessionItems?.() ?? []);
+    const query = match.query.toLocaleLowerCase();
+    const exact: ComposerDropdownValueItem[] = [];
+    const prefixes: ComposerDropdownValueItem[] = [];
+    const substrings: ComposerDropdownValueItem[] = [];
+    for (const item of this.options.getProfileItems?.() ?? []) {
+      const name = item.label.toLocaleLowerCase();
+      if (name === query) exact.push(item);
+      else if (name.startsWith(query)) prefixes.push(item);
+      else if (name.includes(query)) substrings.push(item);
+    }
+    const vault = this.#vaultItems(query, this.options.getSessionItems?.() ?? []);
+    return [...exact, ...prefixes, ...vault, ...substrings];
   }
 
   match(input: string, cursor: number): ComposerTriggerMatch | null {
@@ -196,6 +208,7 @@ export class MentionSource implements ComposerDropdownSource {
     const scan = this.#scan(query);
     return scan.matchingFolders.length > 0
       || scan.matchingFiles.length > 0
+      || this.options.getProfileItems?.().some(item => item.label.toLocaleLowerCase().includes(query))
       || (this.options.getSessionItems?.() ?? []).some(item => item.label.toLocaleLowerCase().includes(query));
   }
 

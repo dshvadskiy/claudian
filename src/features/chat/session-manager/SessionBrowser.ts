@@ -48,9 +48,9 @@ import {
   sessionIndicatorKind,
   sessionItemIcon,
   type SessionStatusDisplay,
-  type SessionStatusIndicatorKind,
   sessionStatusText,
 } from '@/features/chat/session-manager/SessionStatusPresentation';
+import type { SessionStatusKind } from '@/features/chat/state/sessionStatus';
 import { runSessionAction } from '@/features/chat/utils/runSessionAction';
 import { t } from '@/i18n/i18n';
 import { LiveListSorter } from '@/shared/components/LiveListSorter';
@@ -167,6 +167,7 @@ function isNewTabModifierClick(event: MouseEvent): boolean {
 
 export class SessionBrowser {
   private readonly metadataPopover = new SessionMetadataPopover(
+    id => this.deps.plugin.profiles.get(id)?.name,
     () => this.drag.isDragging || this.projectSorter.isDragging,
   );
   private readonly selection = new SessionMultiSelection();
@@ -669,7 +670,7 @@ export class SessionBrowser {
     };
   } {
     const members = this.#withFoldedChildren(section.conversations, options);
-    const readStatus = (): { kind: SessionStatusIndicatorKind | null; showsReview: boolean } => {
+    const readStatus = (): { kind: SessionStatusKind | null; showsReview: boolean } => {
       const statuses = members.map(conversation => this.#renderStatus(conversation, options));
       const kind = groupIndicatorKind(statuses, options);
       const hasReviewConversation = canShowAttention(options)
@@ -1052,7 +1053,7 @@ export class SessionBrowser {
     options: ListRenderOptions,
   ): void {
     const key = lineageFoldKey(parentId);
-    const presentStatus = (): { kind: SessionStatusIndicatorKind | null; isCollapsed: boolean } => {
+    const presentStatus = (): { kind: SessionStatusKind | null; isCollapsed: boolean } => {
       const statuses = children.map(child => this.#renderStatus(child, options));
       // The current session is never hidden in a fold unless the user closed it.
       const holdsCurrent = statuses.some(status => status.openState === 'current');
@@ -1218,7 +1219,7 @@ export class SessionBrowser {
 
   #createSessionStatusIndicator(
     parent: HTMLElement,
-    kind: SessionStatusIndicatorKind,
+    kind: SessionStatusKind,
     isGroup = false,
     isVisible = true,
   ): HTMLElement {

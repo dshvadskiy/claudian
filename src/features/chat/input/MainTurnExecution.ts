@@ -2,13 +2,14 @@ import { Notice } from 'obsidian';
 
 import { parseCompactCommand } from '@/core/commands/compactCommand';
 import type { ProviderExecutionEvent, ProviderTurnEventScope } from '@/core/execution';
+import { sessionMessageSender } from '@/core/messaging/sessionMessageEnvelope';
+import { type ChatSettings, conversationSelections } from '@/core/providers/ChatSettings';
 import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import type { ProviderId } from '@/core/providers/types';
-import { decodeSessionMessage } from '@/core/session-tools/sessionMessageEnvelope';
-import type { ChatMessage, ImageAttachment } from '@/core/types';
+import type { ChatMessage, ConversationSelections, ImageAttachment } from '@/core/types';
+import type { SessionMessageSender } from '@/core/types/chat';
 import type { ChatSessionHost } from '@/features/chat/ChatSessionHost';
-import type { ChatSettings } from '@/features/chat/ChatSettings';
-import type { SessionComposerPort } from '@/features/chat/composer/SessionComposer';
+import type { ComposerDraftController } from '@/features/chat/composer/ComposerDraftController';
 import type { ConversationController } from '@/features/chat/conversation/ConversationController';
 import type { FirstTurnAdmission } from '@/features/chat/conversation/FirstTurnAdmission';
 import {
@@ -19,9 +20,11 @@ import {
 import {
   type ChatExecutionCoordinator,
   ChatExecutionPreHandoffError,
+  ChatHistoryReplacementBlockedError,
+  ChatHistoryUnavailableError,
   type ChatTurnSubmission,
 } from '@/features/chat/execution/ChatExecutionCoordinator';
-import { resolveSessionInstructions } from '@/features/chat/execution/projectInstructions';
+import { resolveSessionInstructions } from '@/features/chat/execution/SessionInstructions';
 import type { MessageRenderer } from '@/features/chat/rendering/MessageRenderer';
 import { hasResponseOutput } from '@/features/chat/rendering/ResponseLayout';
 import type { ChatState } from '@/features/chat/state/ChatState';
@@ -29,22 +32,24 @@ import { captureSelectionSnapshots, createQueuedMessage } from '@/features/chat/
 import type { ChatTurnRequest, TabReviewOutcome } from '@/features/chat/state/types';
 import { ResponseStream } from '@/features/chat/turns/ResponseStream';
 import type { StreamController } from '@/features/chat/turns/StreamController';
-import type { TurnCancelReason, TurnCoordinator } from '@/features/chat/turns/TurnCoordinator';
+import type { TurnCoordinator } from '@/features/chat/turns/TurnCoordinator';
 import type { TurnQueue } from '@/features/chat/turns/TurnQueue';
 import type { TurnSteering } from '@/features/chat/turns/TurnSteering';
 import { t } from '@/i18n/i18n';
 import { toError } from '@/utils/error';
 
-/** Why a session message never reached its recipient's provider. */
-export type SessionMessageUnsentReason = TurnCancelReason | 'failed' | 'deferred' | 'deleted' | 'archived';
+/** Only definitely unsent messages return to the mailbox for a decision. */
+export type UnsentMessageDisposition = 'deferred' | 'retry-history' | 'discarded';
 
 /** The recipient's mailbox defers a session message while competing work runs. */
 export class SessionMessageDeferredError extends Error {}
 
 /** A main turn admitted for execution, with everything captured when it was admitted. */
 export interface MainTurn {
-  origin: 'user' | 'session-message';
-  onUnsent?: (reason: SessionMessageUnsentReason) => void;
+  origin: 'user' | 'mailbox';
+  /** The session a mailbox message is from; absent for the user's own words. */
+  sender?: SessionMessageSender;
+  onUnsent?: (disposition: UnsentMessageDisposition) => void;
   displayContent: string;
   request: ChatTurnRequest;
   images?: ImageAttachment[];
@@ -64,7 +69,7 @@ export interface MainTurnExecutionDeps {
   renderer: MessageRenderer | null;
   streamController: StreamController;
   conversationController: ConversationController;
-  drafts: SessionComposerPort;
+  drafts: ComposerDraftController;
   turns: TurnCoordinator;
   steering: TurnSteering;
   queue: TurnQueue;
@@ -155,17 +160,16 @@ export class MainTurnExecution {
     const { state, streamController, conversationController } = this.deps;
     const { displayContent, request: turnRequest, images: imagesForMessage } = turn;
     const isCompact = parseCompactCommand(turnRequest.text) !== null;
-    const restoreUnsentInput = (request: ChatTurnRequest, merge = true, unsentReason: SessionMessageUnsentReason = 'failed'): void => {
-      if (turn.origin === 'session-message') {
-        const reason: unknown = signal.aborted ? signal.reason : unsentReason;
-        turn.onUnsent?.(reason === 'user' || reason === 'shutdown' || reason === 'new-conversation' || reason === 'deferred' ? reason : 'failed');
+    const restoreUnsentInput = (request: ChatTurnRequest, disposition: UnsentMessageDisposition = 'discarded'): void => {
+      if (turn.origin === 'mailbox') {
+        turn.onUnsent?.(signal.aborted ? 'discarded' : disposition);
         return;
       }
       // Unadmitted interaction replies stay with their prompt; queued replies use normal draft recovery.
       if (turn.assertBeforeHandoff) return;
       // Restore later submissions first so this turn precedes them and any newer unsent draft.
       this.deps.queue.restoreToComposer();
-      this.deps.queue.returnMessageToComposer(createQueuedMessage(displayContent, request), { merge });
+      this.deps.queue.returnMessageToComposer(createQueuedMessage(displayContent, request), conversationController.isPreviewingBranch);
     };
     // Capture and consume the main submission before native navigation can yield
     // and the shared composer can switch to another destination.
@@ -198,11 +202,10 @@ export class MainTurnExecution {
     const admission = this.deps.firstTurn.begin(messagesBeforeTurn, isCompact);
     const hadPendingConversationSave = state.hasPendingConversationSave;
 
-    const sender = turn.origin === 'session-message' ? decodeSessionMessage(turnRequest.text) : null;
     const userMsg: ChatMessage = {
       id: this.deps.generateId(),
       role: 'user',
-      ...(sender ? { sessionMessage: { from: sender.from, sessionId: sender.sessionId } } : {}),
+      ...(turn.sender ? { sessionMessage: turn.sender } : {}),
       content: displayContent,
       displayContent,                // Original user input (for UI display)
       timestamp: Date.now(),
@@ -240,10 +243,14 @@ export class MainTurnExecution {
     };
 
     try {
-      await admission.ensureConversation(() => ({
-        providerId: this.deps.getProviderId(),
-        model: this.deps.getSettings().model || undefined,
-      }));
+      await admission.ensureConversation(() => {
+        const settings = this.deps.getSettings();
+        return {
+          providerId: this.deps.getProviderId(),
+          selectedModel: settings.model || undefined,
+          ...conversationSelections(settings),
+        };
+      });
       if ((turn.origin === 'user' && this.#retainUnsentTurnOnClose(signal)) || restoreCancelledInput()) return;
       await admission.titleFirstTurn();
       if ((turn.origin === 'user' && this.#retainUnsentTurnOnClose(signal)) || restoreCancelledInput()) return;
@@ -296,12 +303,11 @@ export class MainTurnExecution {
     try {
       userMsg.content = admittedTurnRequest.text;
       userMsg.linkedContentPath = admittedTurnRequest.linkedContentPath;
-      const submission = await this.createSubmission(
-        displayContent,
-        admittedTurnRequest,
-        userMsg,
-        assistantMsg,
-      );
+      const submission = await this.createSubmission(displayContent, admittedTurnRequest, userMsg, assistantMsg).catch(error => {
+        // All mailbox preparation failures precede provider execution, including workspace resolution.
+        if (turn.origin !== 'mailbox' || error instanceof ChatExecutionPreHandoffError) throw error;
+        throw new ChatExecutionPreHandoffError(error);
+      });
       if (turn.assertBeforeHandoff) submission.assertBeforeHandoff = turn.assertBeforeHandoff;
       const result = await coordinator.execute(submission, signal);
       end = result.status === 'invalidated'
@@ -319,8 +325,9 @@ export class MainTurnExecution {
           finalAssistant.assistantMessageId = checkpoint;
         }
       }
-      if (!result.accepted && turn.origin === 'session-message') {
-        restoreUnsentInput(admittedTurnRequest);
+      if (!result.accepted && turn.origin === 'mailbox') {
+        // Stop or transport loss can beat the provider's acknowledgement. Only a definite
+        // pre-handoff rejection below can tell the sender it is safe to retry.
         rollbackFailedTurn(assistantMsg);
         end = { kind: 'unsent', invalidated: result.status === 'invalidated' };
       }
@@ -338,8 +345,15 @@ export class MainTurnExecution {
     } catch (error) {
       if (error instanceof ChatExecutionPreHandoffError) {
         if (!turn.assertBeforeHandoff && (turn.origin === 'user' && this.#retainUnsentTurnOnClose(signal, assistantMsg.id))) return;
-        const deferred = error.cause instanceof SessionMessageDeferredError;
-        restoreUnsentInput(admittedTurnRequest, true, deferred ? 'deferred' : 'failed');
+        let disposition: UnsentMessageDisposition = 'discarded';
+        if (turn.origin === 'mailbox') {
+          if (error instanceof ChatHistoryUnavailableError) disposition = 'retry-history';
+          else if (error.cause instanceof SessionMessageDeferredError || error instanceof ChatHistoryReplacementBlockedError) {
+            disposition = 'deferred';
+          }
+        }
+        const deferred = disposition !== 'discarded';
+        restoreUnsentInput(admittedTurnRequest, disposition);
         rollbackFailedTurn(assistantMsg);
         end = { kind: 'unsent', invalidated: end.kind === 'invalidated' };
         if (deferred) scheduledContinuation = this.deps.queue.scheduleContinuation();
@@ -380,7 +394,7 @@ export class MainTurnExecution {
             // Stop restored queued input already; the withdrawn prompt goes back ahead of it, as unsent input does.
             const draft = createQueuedMessage(displayContent, admittedTurnRequest);
             await conversationController.withdrawStoppedPrompt(userMsg.id, () => {
-              this.deps.queue.returnMessageToComposer(draft, { merge: true });
+              this.deps.queue.returnMessageToComposer(draft);
             });
           }
           scheduledContinuation = this.deps.queue.scheduleContinuation();
@@ -418,10 +432,23 @@ export class MainTurnExecution {
     const workingDirectory = this.deps.getExecutionCoordinator()?.workingDirectory ?? getChatWorkingDirectory(plugin);
     // Membership and project edits apply from the next submission; a steer joins with the same prompt.
     const conversationId = state.currentConversationId;
-    const sessionInstructions = resolveSessionInstructions(
-      plugin.projects,
-      conversationId ? plugin.getConversationSummary(conversationId) : null,
-    );
+    const conversation = conversationId ? plugin.getConversationSummary(conversationId) : null;
+    const sessionInstructions = resolveSessionInstructions(plugin, conversation);
+
+    // Pin only missing choices, using the same snapshot as this turn, including newly discovered effort.
+    if (conversation) {
+      const missing: ConversationSelections = {};
+      if (conversation.selectedPermissionMode === undefined) missing.selectedPermissionMode = settings.permissionMode;
+      if (conversation.selectedServiceTier === undefined) missing.selectedServiceTier = settings.serviceTier;
+      if (conversation.selectedReasoning === undefined && settings.reasoning !== null) missing.selectedReasoning = settings.reasoning;
+      if (Object.keys(missing).length) {
+        try {
+          await plugin.updateConversation(conversation.id, missing);
+        } catch (error) {
+          throw new ChatExecutionPreHandoffError(error);
+        }
+      }
+    }
 
     const submission = this.#captureSubmission(displayContent, request, user, assistant);
     const executionWorkingDirectory = await ProviderRegistry.resolveExecutionWorkingDirectory(plugin.providerHost, providerId, workingDirectory);
@@ -457,6 +484,7 @@ export class MainTurnExecution {
       canonicalText: request.text,
       context: {
         ...(selections.length ? { selections } : {}),
+        ...(request.profileReferences?.length ? { profileReferences: request.profileReferences } : {}),
         ...(request.sessionReferences?.length ? { sessionReferences: request.sessionReferences } : {}),
         ...(request.linkedContentPath
           ? { linkedContent: { path: request.linkedContentPath } }
@@ -551,11 +579,11 @@ export class MainTurnExecution {
     const images = expected?.images;
     if (displayContent || expected?.persistedContent || (images?.length ?? 0) > 0) {
       // A steered session message keeps its sender, as history replay decodes it.
-      const sender = decodeSessionMessage(persistedContent);
+      const sender = sessionMessageSender(persistedContent);
       const userMessage: ChatMessage = {
         id: this.deps.generateId(),
         role: 'user',
-        ...(sender ? { sessionMessage: { from: sender.from, sessionId: sender.sessionId } } : {}),
+        ...sender,
         content: persistedContent,
         displayContent,
         timestamp: Date.now(),
@@ -564,7 +592,7 @@ export class MainTurnExecution {
         ...(nativeUserMessageId ? { userMessageId: nativeUserMessageId } : {}),
       };
       this.deps.state.addMessage(userMessage);
-      if (expected && !sender) this.deps.renderer?.addPrompt(userMessage, 'steer');
+      if (expected && !sender.sessionMessage) this.deps.renderer?.addPrompt(userMessage, 'steer');
       else this.deps.renderer?.addMessage(userMessage);
     }
     echo.settle();

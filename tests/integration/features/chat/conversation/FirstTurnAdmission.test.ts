@@ -62,6 +62,7 @@ describe('FirstTurnAdmission', () => {
     expect(fixture.plugin.createConversation).toHaveBeenCalledWith({
       providerId: 'claude',
       selectedModel: 'claude-model',
+      selectedReasoning: 'high', selectedPermissionMode: 'normal', selectedServiceTier: 'standard',
       linkedContentPath: 'Projects/Plan.md',
     });
     expect(linkedContentController.getSnapshot()).toEqual({ mode: 'locked', path: 'Projects/Plan.md' });
@@ -93,6 +94,7 @@ describe('FirstTurnAdmission', () => {
     // No live record: whether the seed still names a project is the repository's decision at creation, not admission's.
     Object.assign(fixture.plugin, { projects: createProjectsFake([]) });
     fixture.state.currentConversationId = null;
+    fixture.deps.conversationController.selectProfile('writer');
     fixture.deps.conversationController.seedDraftProject('project-1');
     fixture.plugin.createConversation
       .mockRejectedValueOnce(new Error('storage unavailable'))
@@ -101,7 +103,10 @@ describe('FirstTurnAdmission', () => {
     await expect(fixture.controller.sendMessage({ content: 'First attempt' })).rejects.toThrow('storage unavailable');
     await fixture.controller.sendMessage({ content: 'Retry' });
 
-    const expected = { providerId: 'claude', selectedModel: 'claude-model', projectId: 'project-1' };
+    const expected = {
+      providerId: 'claude', selectedModel: 'claude-model', projectId: 'project-1', profileId: 'writer',
+      selectedReasoning: 'high', selectedPermissionMode: 'normal', selectedServiceTier: 'standard',
+    };
     expect(fixture.plugin.createConversation.mock.calls).toEqual([[expected], [expected]]);
     expect(fixture.state.currentConversationId).toBe('project-conversation');
   });

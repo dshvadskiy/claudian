@@ -1,6 +1,10 @@
 import type { ProviderBackgroundTask } from '@/core/execution';
 import type { ProviderId } from '@/core/providers/types';
+import type { ConversationSelections } from '@/core/types';
+import type { ProfileSelection } from '@/core/types/Profile';
+import { ComposerDraftController } from '@/features/chat/composer/ComposerDraftController';
 import type { ChatExecutionCoordinator } from '@/features/chat/execution/ChatExecutionCoordinator';
+import { SessionHistorySync } from '@/features/chat/sessions/SessionHistorySync';
 import type { SessionMailbox } from '@/features/chat/sessions/SessionMailbox';
 import type { SessionChange, SessionModel } from '@/features/chat/sessions/SessionModel';
 import type { SideChatController } from '@/features/chat/side-chat/SideChatController';
@@ -17,8 +21,16 @@ export interface SessionIdentity {
   draftSessionKey?: string;
 }
 
+type DraftChoices = ConversationSelections & { selectedModel?: string };
+
+export class DraftSelections extends Map<ProviderId, DraftChoices> {
+  merge(providerId: ProviderId, choices: DraftChoices): void {
+    this.set(providerId, { ...this.get(providerId), ...choices });
+  }
+}
+
 type SessionBinding = { providerId: ProviderId | null } & (
-  | { phase: 'draft'; draftModel: string | null; claimConversation?: (id: string) => void }
+  | { phase: 'draft'; selections: DraftSelections; draftModel: string | null; claimConversation?: (id: string) => void }
   | { phase: 'bound'; conversationId: string }
 );
 
@@ -27,7 +39,7 @@ export type SessionSignal =
   | { readonly type: 'progress'; readonly progress: ResponseProgress }
   | { readonly type: 'interaction'; readonly interactionId: string; readonly pending: boolean };
 
-/** Automatic replies arrive outside the foreground turn coordinator. The pool owns their completion events. */
+/** The pool observes native completions that can arrive outside a foreground turn. */
 type RuntimeSignal = SessionSignal | { readonly type: 'automatic-reply' };
 
 let nextSessionKey = 0;
@@ -36,12 +48,14 @@ export class ChatSessionRuntime {
   /** Stable for the session's lifetime; how a held draft is reattached before it has a conversation. */
   readonly sessionKey = `session-${++nextSessionKey}`;
   readonly attention = new SessionAttention();
+  /** Unsent composer input, shown by whichever view presents this session; it outlives the evictable model. */
+  readonly drafts = new ComposerDraftController();
   private binding: SessionBinding;
   private currentModel: SessionModel | null = null;
   private mailboxOwner: SessionMailbox | null = null;
   private childOwner: SideChatController | null = null;
   private readonly listeners = new Set<() => void>();
-  private readonly hydrationListeners = new Set<() => void>();
+  readonly history: SessionHistorySync;
   private readonly signalListeners = new Set<(signal: RuntimeSignal) => void>();
   private pendingBackgroundWork = 0;
   private readonly modelWork = new Set<Promise<unknown>>();
@@ -124,15 +138,6 @@ export class ChatSessionRuntime {
     return () => this.listeners.delete(listener);
   }
 
-  subscribeHydrated(listener: () => void): () => void {
-    this.hydrationListeners.add(listener);
-    return () => this.hydrationListeners.delete(listener);
-  }
-
-  notifyHydrated(): void {
-    for (const listener of this.hydrationListeners) listener();
-  }
-
   notifyChanged(): void {
     for (const listener of this.listeners) listener();
   }
@@ -155,8 +160,6 @@ export class ChatSessionRuntime {
 
   /** Selections survive presentation changes and idle provider release. */
   readonly effortReturnPoints = new Map<string, string>();
-  readonly reasoningSelections = new Map<string, string>();
-  readonly providerSelections = new Map<ProviderId, { permissionMode: string; serviceTier: string }>();
   /** The single owner of this session's foreground turn activity. */
   readonly turns = new TurnCoordinator(() => this.admitsConversationOperations);
   private backgroundWork: Promise<void> = Promise.resolve();
@@ -167,10 +170,12 @@ export class ChatSessionRuntime {
     private readonly coordinator: ChatExecutionCoordinator,
     private readonly createModel: (session: ChatSessionRuntime) => SessionModel,
     claimConversation?: (id: string) => void,
+    readRevision?: (id: string) => Promise<string | null>,
   ) {
+    this.history = new SessionHistorySync(this, readRevision);
     const { providerId, conversationId, draftModel } = identity;
     this.binding = conversationId === null
-      ? { phase: 'draft', draftModel, providerId, claimConversation }
+      ? { phase: 'draft', selections: new DraftSelections(), draftModel, providerId, claimConversation }
       : { phase: 'bound', conversationId, providerId };
     let wasActive = false;
     this.turns.subscribe(() => {
@@ -187,6 +192,9 @@ export class ChatSessionRuntime {
 
   get providerId(): ProviderId | null { return this.binding.providerId; }
   get conversationId(): string | null { return this.binding.phase === 'bound' ? this.binding.conversationId : null; }
+  get draftSelections(): DraftSelections | undefined {
+    return this.binding.phase === 'draft' ? this.binding.selections : undefined;
+  }
   get draftModel(): string | null { return this.binding.phase === 'draft' ? this.binding.draftModel : null; }
   get executionCoordinator(): ChatExecutionCoordinator { return this.coordinator; }
   get acceptsIntents(): boolean { return !this.disposal.started; }
@@ -243,6 +251,14 @@ export class ChatSessionRuntime {
     return this.coordinator.isWritingNativeHistory || this.hasActiveTurn || this.hasPendingTurnWork || !!this.currentModel?.hasQueuedInput;
   }
 
+  /**
+   * Main work that Stop would cancel now. Narrower than `isMainWorking`, which also counts work that only
+   * settles by itself, such as history recovery or a subagent the provider no longer lists.
+   */
+  get hasStoppableMainWork(): boolean {
+    return this.hasActiveTurn || this.hasMainBackgroundWork || !!this.currentModel?.inputController.isPreparingMainTurn;
+  }
+
   /** Any foreground or background work a user can see. */
   get isWorking(): boolean {
     return this.isMainWorking || !!this.childOwner?.isWorking;
@@ -278,6 +294,20 @@ export class ChatSessionRuntime {
     if (this.hasMainBackgroundWork) this.coordinator.cancelBackgroundWork();
   }
 
+  /** Stops main work as the user's Stop would, keeping waiting mailbox messages; whether anything ran. */
+  stopMainWork(): boolean {
+    const running = this.hasStoppableMainWork;
+    if (this.currentModel) this.currentModel.inputController.interruptForSessionMessage();
+    else this.stopMainBackgroundWork();
+    return running;
+  }
+
+  /** The user's Stop from outside the session's composer: also discards waiting messages; whether anything ran. */
+  stopForUser(): boolean {
+    this.mailboxOwner?.clear();
+    return this.stopMainWork();
+  }
+
   /**
    * Shutdown's synchronous fence, ahead of the drain's `cancelTurn`: closes intent admission and
    * aborts the admitted turn, whose signal stops its provider execution. Interactions and detached
@@ -299,9 +329,26 @@ export class ChatSessionRuntime {
     this.replaceIdentity(conversationId, providerId, null);
   }
 
-  selectDraft(providerId: ProviderId | null, model: string | null): void {
-    if (this.conversationId !== null) throw new Error('Cannot select a draft on a bound session');
-    this.replaceIdentity(null, providerId, model);
+  selectDraftProfile({ providerId, model, reasoning, permissionMode, id }: ProfileSelection): void {
+    this.draftSelections?.merge(providerId, {
+      selectedModel: model, selectedReasoning: reasoning ?? undefined,
+      ...(permissionMode !== null && { selectedPermissionMode: permissionMode }),
+    });
+    this.selectDraft(providerId, model, id);
+  }
+
+  /** Omit profileId for manual model changes. A rollback can explicitly clear it with null. */
+  selectDraft(providerId: ProviderId | null, model: string | null, profileId?: string | null): void {
+    const current = this.binding;
+    if (current.phase !== 'draft') throw new Error('Cannot select a draft on a bound session');
+    const changed = providerId !== current.providerId || model !== current.draftModel;
+    if (changed) {
+      this.binding = { ...current, providerId, draftModel: model };
+      this.identityRevisionValue++;
+    }
+    // Both context and identity notifications must observe the complete selection.
+    if (profileId !== undefined) this.model.conversationController.selectProfile(profileId ?? undefined);
+    if (changed) this.publish('identity');
   }
 
   setConversationId(conversationId: string | null): void {
@@ -317,14 +364,10 @@ export class ChatSessionRuntime {
       return;
     }
 
-    if (conversationId === null) {
-      if (providerId === current.providerId && draftModel === current.draftModel) return;
-      this.binding = { ...current, providerId, draftModel };
-    } else {
-      // The pool must accept the ID before the draft or its revision changes.
-      current.claimConversation?.(conversationId);
-      this.binding = { phase: 'bound', conversationId, providerId };
-    }
+    if (conversationId === null) return this.selectDraft(providerId, draftModel);
+    // The pool must accept the ID before the draft or its revision changes.
+    current.claimConversation?.(conversationId);
+    this.binding = { phase: 'bound', conversationId, providerId };
     this.identityRevisionValue++;
     this.publish('identity');
   }
@@ -376,7 +419,6 @@ export class ChatSessionRuntime {
     model?.dispose();
     this.currentModel = null;
     this.listeners.clear();
-    this.hydrationListeners.clear();
     this.signalListeners.clear();
     const failures = results.filter(result => result.status === 'rejected');
     if (failures.length) throw new AggregateError(failures.map(result => result.reason as unknown), 'Failed to drain session');

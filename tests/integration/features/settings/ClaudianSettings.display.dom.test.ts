@@ -2,12 +2,15 @@
 import { axe } from '@test/helpers/accessibility';
 import { claudeCatalogFixture } from '@test/helpers/claudeModels';
 import { TEST_CODEX_CATALOG } from '@test/helpers/codexModels';
+import { firePointer } from '@test/helpers/dom/pointer';
 import { createFeatureHostFixture } from '@test/helpers/FeatureHostFixture';
 import { controlChangeSettled } from '@test/helpers/ObsidianHost';
 import { createObsidianPlugin, mountSettingTab } from '@test/helpers/ObsidianSettingsHost';
-import { fireEvent, within } from '@testing-library/dom';
-import { Setting } from 'obsidian';
+import { fireEvent, waitFor, within } from '@testing-library/dom';
+import { Notice, Setting } from 'obsidian';
 
+import { ProfileService } from '@/app/profiles/ProfileService';
+import { ProfileStore } from '@/app/profiles/ProfileStore';
 import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import { ProviderWorkspaceRegistry } from '@/core/providers/ProviderWorkspaceRegistry';
 import type { ProviderSettingsTabRenderer } from '@/core/providers/types';
@@ -75,8 +78,267 @@ async function createSettings(
   const tab = new ClaudianSettingTab(host.app, plugin, host);
   const dispose = mountSettingTab(tab, container);
   cleanups.push(async () => { dispose(); await coordinator.persistCurrent(); await fixture.dispose(); });
-  return { vault, tab, settings, storage: fixture.settingsStorage, persist, container, host, getAdapter, providers, dispose, mutations, notifications: fixture.notifications };
+  return { vault, coordinator, tab, settings, storage: fixture.settingsStorage, persist, container, host, getAdapter, providers, dispose, mutations, notifications: fixture.notifications };
 }
+
+it('creates a profile from the Profiles tab and rejects duplicate names in the editor', async () => {
+  const h = await createSettings();
+  const ui = within(h.container);
+  fireEvent.click(ui.getByRole('button', { name: 'Profiles' }));
+  fireEvent.click(ui.getByRole('button', { name: 'Add profile' }));
+  const editor = () => within(within(document.body).getByRole('dialog'));
+  const name = editor().getByRole<HTMLInputElement>('textbox', { name: 'Name' });
+  fireEvent.input(name, { target: { value: 'Writer' } });
+  const model = editor().getByRole<HTMLSelectElement>('combobox', { name: 'Model' });
+  const codex = within(model).getByRole<HTMLOptionElement>('option', { name: /Codex/ });
+  fireEvent.change(model, { target: { value: codex.value } });
+  expect(editor().getByRole('option', { name: 'Approve for me' })).toBeDefined();
+  expect(await axe(within(document.body).getByRole('dialog'))).toHaveNoViolations();
+  fireEvent.click(editor().getByRole('button', { name: 'Save' }));
+  const duplicate = await ui.findByRole('button', { name: 'Duplicate Writer' });
+  expect(ui.getByText('GPT-5.5')).toBeDefined();
+  expect(ui.getByText('High · Approve for me')).toBeDefined();
+  fireEvent.click(duplicate);
+  fireEvent.input(editor().getByRole('textbox', { name: 'Name' }), { target: { value: ' writer ' } });
+  fireEvent.click(editor().getByRole('button', { name: 'Save' }));
+  expect((await editor().findByRole('alert')).textContent).toMatch(/already/);
+  fireEvent.input(editor().getByRole('textbox', { name: 'Name' }), { target: { value: 'Editor' } });
+  fireEvent.click(editor().getByRole('button', { name: 'Save' }));
+  fireEvent.click(await ui.findByRole('button', { name: 'Edit Editor' }));
+  fireEvent.input(editor().getByRole('textbox', { name: 'Name' }), { target: { value: 'Reviewer' } });
+  fireEvent.click(editor().getByRole('button', { name: 'Save' }));
+  fireEvent.click(await ui.findByRole('button', { name: 'Delete Reviewer' }));
+  fireEvent.click(editor().getByRole('button', { name: 'Delete' }));
+  await waitFor(() => expect(h.host.profiles.list()).toMatchObject([{ name: 'Writer', providerId: 'codex' }]));
+  expect(ui.getByRole('button', { name: 'Edit Writer' })).toBeDefined();
+  expect(ui.queryByRole('button', { name: 'Edit Reviewer' })).toBeNull();
+});
+
+describe('profile order', () => {
+  const SIZE = 100;
+  const COLUMNS = 2;
+  /** How far the settings pane around the cards is scrolled. */
+  let paneScroll = 0;
+  const originalRect = HTMLElement.prototype.getBoundingClientRect;
+  // jsdom has no layout: profile cards fill rows of two.
+  beforeEach(() => {
+    paneScroll = 0;
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (this.classList.contains('claudian-profile-list')) return new DOMRect(0, -paneScroll);
+      if (!this.classList.contains('claudian-profile-item')) return originalRect.call(this);
+      const index = Array.from(this.parentElement!.children).indexOf(this);
+      return new DOMRect((index % COLUMNS) * SIZE, Math.floor(index / COLUMNS) * SIZE - paneScroll, SIZE, SIZE);
+    };
+  });
+  afterEach(() => { HTMLElement.prototype.getBoundingClientRect = originalRect; });
+
+  function drag(from: Element, [startX, startY]: [number, number], [endX, endY]: [number, number]) {
+    firePointer('pointerDown', from, startY, startX);
+    firePointer('pointerMove', document, endY, endX);
+    firePointer('pointerUp', document, endY, endX);
+  }
+
+  async function openProfiles() {
+    let failure: Error | undefined;
+    const h = await createSettings({}, async () => {
+      const error = failure;
+      failure = undefined;
+      if (error) throw error;
+    });
+    for (const name of ['Editor', 'Planner', 'Writer']) {
+      await h.host.profiles.save({
+        name, description: '', providerId: 'claude', model: 'sonnet', permissionMode: null, reasoning: null, prompt: '',
+      });
+    }
+    const ui = within(h.container);
+    fireEvent.click(ui.getByRole('button', { name: 'Profiles' }));
+    return {
+      ...h, ui,
+      edit: (name: string) => ui.getByRole('button', { name: `Edit ${name}` }),
+      shown: () => ui.getAllByRole('button', { name: /^Edit / }).map(button => button.getAttribute('aria-label')!.slice(5)),
+      saved: () => h.host.profiles.list().map(profile => profile.name),
+      failNextSave: () => { failure = new Error('write failed'); },
+    };
+  }
+
+  it('drags a profile across rows and columns, leaving its action buttons alone', async () => {
+    const h = await openProfiles();
+    const card = (name: string) => h.ui.getByText(name).closest<HTMLElement>('.claudian-profile-item')!;
+    expect(h.shown()).toEqual(['Editor', 'Planner', 'Writer']);
+    // Editor and Planner share the first row; Writer starts the second.
+    drag(h.ui.getByRole('button', { name: 'Duplicate Writer' }), [50, 150], [150, 50]);
+    expect(h.shown()).toEqual(['Editor', 'Planner', 'Writer']);
+
+    firePointer('pointerDown', h.ui.getByText('Writer'), 150, 50);
+    firePointer('pointerMove', document, 60, 140);
+    expect(card('Writer').style.transform).toBe('translate(90px, -90px)');
+    expect(card('Planner').style.transform).toBe('translate(-100px, 100px)');
+    expect(card('Editor').style.transform).toBe('');
+    firePointer('pointerUp', document, 60, 140);
+    // The browser's click for that release does not open the card.
+    fireEvent.click(h.ui.getByText('Writer'));
+    expect(within(document.body).queryByRole('dialog')).toBeNull();
+    await waitFor(() => expect(h.shown()).toEqual(['Editor', 'Writer', 'Planner']));
+    expect(h.saved()).toEqual(['Editor', 'Writer', 'Planner']);
+    expect(card('Writer').style.transform).toBe('');
+
+    // A sideways drag sorts within a row.
+    drag(h.ui.getByText('Editor'), [50, 50], [150, 50]);
+    await waitFor(() => expect(h.shown()).toEqual(['Writer', 'Editor', 'Planner']));
+    expect(await axe(h.container)).toHaveNoViolations();
+  });
+
+  it('keeps a lifted card under the pointer while the settings pane scrolls', async () => {
+    const h = await openProfiles();
+    const card = h.ui.getByRole('group', { name: 'Editor' });
+    firePointer('pointerDown', h.ui.getByText('Editor'), 50, 50);
+    firePointer('pointerMove', document, 60, 50);
+    expect(card.style.transform).toBe('translate(0px, 10px)');
+    // The pane scrolls most of a row with the pointer held still, bringing Writer's slot under it.
+    paneScroll = 80;
+    fireEvent.scroll(h.container);
+    expect(card.style.transform).toBe('translate(0px, 90px)');
+    firePointer('pointerUp', document, 60, 50);
+    await waitFor(() => expect(h.shown()).toEqual(['Planner', 'Writer', 'Editor']));
+  });
+
+  it('opens one editor from anywhere on a card, but not from its actions', async () => {
+    const h = await openProfiles();
+    const page = within(document.body);
+    const card = within(h.ui.getByRole('group', { name: 'Planner' }));
+    for (const target of [card.getByText(/sonnet/i), card.getByRole('button', { name: 'Edit Planner' })]) {
+      fireEvent.click(target);
+      const editor = within(page.getByRole('dialog', { name: 'Edit profile' }));
+      expect(editor.getByRole<HTMLInputElement>('textbox', { name: 'Name' }).value).toBe('Planner');
+      fireEvent.click(editor.getByRole('button', { name: 'Cancel' }));
+      expect(page.queryByRole('dialog')).toBeNull();
+    }
+    fireEvent.click(card.getByRole('button', { name: 'Duplicate Planner' }));
+    expect(page.getByRole('dialog', { name: 'Add profile' })).toBeDefined();
+  });
+
+  it('moves a profile with the arrow keys and keeps focus on its action', async () => {
+    const h = await openProfiles();
+    h.edit('Editor').focus();
+    fireEvent.keyDown(h.edit('Editor'), { key: 'ArrowDown' });
+    await waitFor(() => expect(h.shown()).toEqual(['Planner', 'Editor', 'Writer']));
+    expect(document.activeElement).toBe(h.edit('Editor'));
+    fireEvent.keyDown(h.edit('Editor'), { key: 'ArrowLeft' });
+    await waitFor(() => expect(h.shown()).toEqual(['Editor', 'Planner', 'Writer']));
+    expect(h.saved()).toEqual(['Editor', 'Planner', 'Writer']);
+  });
+
+  it('keeps focus on the moved profile when synced profiles share a name', async () => {
+    const h = await createSettings();
+    const profile = { name: 'Writer', providerId: 'claude', model: 'sonnet', permissionMode: null, reasoning: null, prompt: '' };
+    Object.assign(h.host, { profiles: new ProfileService([
+      { ...profile, id: 'first', description: 'First' }, { ...profile, id: 'second', description: 'Second' },
+    ], new ProfileStore(h.vault.files), h.coordinator) });
+    const ui = within(h.container);
+    fireEvent.click(ui.getByRole('button', { name: 'Profiles' }));
+    const [first] = ui.getAllByRole('button', { name: 'Delete Writer' });
+    first.focus();
+    fireEvent.keyDown(first, { key: 'ArrowRight' });
+    await waitFor(() => expect(ui.getAllByRole('group', { name: 'Writer' }).map(card => within(card).getByText(/First|Second/).textContent))
+      .toEqual(['Second', 'First']));
+    expect(document.activeElement).toBe(ui.getAllByRole('button', { name: 'Delete Writer' })[1]);
+  });
+
+  it('counts every arrow key pressed before the first move is saved', async () => {
+    const h = await openProfiles();
+    fireEvent.keyDown(h.edit('Editor'), { key: 'ArrowRight' });
+    fireEvent.keyDown(h.edit('Editor'), { key: 'ArrowRight' });
+    await waitFor(() => expect(h.shown()).toEqual(['Planner', 'Writer', 'Editor']));
+  });
+
+  it('restores the order and reports a failed save', async () => {
+    const h = await openProfiles();
+    h.failNextSave();
+    vi.mocked(Notice).mockClear();
+    drag(h.ui.getByText('Writer'), [50, 150], [50, 50]);
+    await waitFor(() => expect(Notice).toHaveBeenCalledWith('Could not update the profile.'));
+    expect(h.shown()).toEqual(['Editor', 'Planner', 'Writer']);
+    expect(h.saved()).toEqual(['Editor', 'Planner', 'Writer']);
+  });
+
+  it('drops a held drag when settings close', async () => {
+    const h = await openProfiles();
+    firePointer('pointerDown', h.ui.getByText('Writer'), 150, 50);
+    firePointer('pointerMove', document, 0);
+    h.dispose();
+    firePointer('pointerUp', document, 0);
+    await h.host.mutateSettings(() => {});
+    expect(h.saved()).toEqual(['Editor', 'Planner', 'Writer']);
+  });
+});
+
+it('keeps saved and unsaved profile choices across models until the provider changes', async () => {
+  const catalog = claudeCatalogFixture(['sonnet', 'opus', 'haiku'], ['low', 'medium', 'high']);
+  catalog.discoveredModels[2].supportedEffortLevels = ['high'];
+  const { container, host } = await createSettings({
+    providerConfigs: { claude: catalog },
+    savedProviderPermissionMode: { claude: 'yolo' },
+  });
+  const profile = await host.profiles.save({
+    name: 'Writer', description: '', providerId: 'claude', model: 'sonnet',
+    permissionMode: 'manual', reasoning: 'low', prompt: '',
+  });
+  const ui = within(container);
+  fireEvent.click(ui.getByRole('button', { name: 'Profiles' }));
+  fireEvent.click(ui.getByRole('button', { name: 'Edit Writer' }));
+  const editor = within(within(document.body).getByRole('dialog'));
+  const model = editor.getByRole<HTMLSelectElement>('combobox', { name: 'Model' });
+  const effort = editor.getByRole<HTMLSelectElement>('combobox', { name: 'Effort' });
+  const mode = editor.getByRole<HTMLSelectElement>('combobox', { name: 'Permission mode' });
+  const chooseModel = (name: RegExp) => {
+    const option = within(model).getByRole<HTMLOptionElement>('option', { name });
+    fireEvent.change(model, { target: { value: option.value } });
+  };
+  chooseModel(/opus/i);
+  expect(mode.value).toBe('manual');
+  expect(effort.value).toBe('low');
+  fireEvent.change(mode, { target: { value: 'acceptEdits' } });
+  fireEvent.change(effort, { target: { value: 'medium' } });
+  chooseModel(/sonnet/i);
+  expect(mode.value).toBe('acceptEdits');
+  expect(effort.value).toBe('medium');
+  chooseModel(/haiku/i);
+  expect(mode.value).toBe('acceptEdits');
+  expect(effort.value).toBe('high');
+  chooseModel(/Codex/);
+  expect(mode.value).toBe('auto-review');
+  chooseModel(/sonnet/i);
+  expect(mode.value).toBe('yolo');
+  fireEvent.change(mode, { target: { value: 'manual' } });
+  fireEvent.change(effort, { target: { value: 'low' } });
+  chooseModel(/opus/i);
+  fireEvent.click(editor.getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(host.profiles.get(profile.id)).toMatchObject({
+    model: 'opus', permissionMode: 'manual', reasoning: 'low',
+  }));
+});
+
+it('keeps the choices of a profile whose model is gone when a replacement from the same provider is picked', async () => {
+  const { container, host } = await createSettings({
+    providerConfigs: { claude: claudeCatalogFixture(['sonnet'], ['low', 'high']) },
+    savedProviderPermissionMode: { claude: 'yolo' },
+  });
+  const profile = await host.profiles.save({
+    name: 'Writer', description: '', providerId: 'claude', model: 'retired',
+    permissionMode: 'manual', reasoning: 'low', prompt: '',
+  });
+  const ui = within(container);
+  fireEvent.click(ui.getByRole('button', { name: 'Profiles' }));
+  fireEvent.click(ui.getByRole('button', { name: 'Edit Writer' }));
+  const editor = within(within(document.body).getByRole('dialog'));
+  const model = editor.getByRole<HTMLSelectElement>('combobox', { name: 'Model' });
+  fireEvent.change(model, { target: { value: within(model).getByRole<HTMLOptionElement>('option', { name: /sonnet/i }).value } });
+  expect(editor.getByRole<HTMLSelectElement>('combobox', { name: 'Permission mode' }).value).toBe('manual');
+  fireEvent.click(editor.getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(host.profiles.get(profile.id)).toMatchObject({
+    model: 'sonnet', permissionMode: 'manual', reasoning: 'low',
+  }));
+});
 
 it('renders the declarative settings surface and loads real skills only on first activation', async () => {
   const h = await createSettings();
@@ -258,6 +520,11 @@ it('updates a disabled provider surface from its committed enablement notificati
     enableAutoTitleGeneration: true, titleGenerationModel: 'openai-codex/gpt-5.5',
   });
   const titleModels = within(h.container).getByRole('combobox', { name: t('settings.titleModel.name') });
+  // jsdom has no layout. Obsidian's measuring select has zero width while General is hidden.
+  const measure = titleModels.parentElement!.querySelector('select.is-measuring')!;
+  Object.defineProperty(measure, 'offsetWidth', {
+    get: () => measure.closest('.claudian-settings-tab-content--active') ? 124 : 0,
+  });
   expect(within(titleModels).queryByRole('option', { name: 'Codex: GPT-5.5' })).toBeNull();
   expect(within(h.container).getByRole('status').textContent).toBe(t('settings.titleModel.unavailableWarning'));
   fireEvent.click(within(h.container).getByRole('button', { name: t('settings.tabs.providers') }));
@@ -270,7 +537,9 @@ it('updates a disabled provider surface from its committed enablement notificati
   expect(content.classList.contains('claudian-settings-provider-content--disabled')).toBe(false);
   expect((await h.storage.load()).providerConfigs.codex?.enabled).toBe(true);
   expect(h.notifications).toEqual(['codex']);
-  expect(within(titleModels).getByRole('option', { name: 'Codex: GPT-5.5' })).toBeDefined();
+  fireEvent.click(within(h.container).getByRole('button', { name: t('settings.tabs.general') }));
+  expect(within(titleModels).getByRole('option', { name: 'Codex: GPT-5.5', selected: true })).toBeDefined();
+  expect(titleModels.style.getPropertyValue('--dropdown-fitted-width')).toBe('124px');
   expect(within(h.container).queryByRole('status')).toBeNull();
 });
 

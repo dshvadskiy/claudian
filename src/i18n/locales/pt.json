@@ -133,12 +133,21 @@
       "generating": "Gerando visualização…",
       "frameTitle": "Widget interativo",
       "showSource": "Mostrar o código do widget",
+      "reset": "Redefinir widget",
+      "expand": "Expandir widget",
+      "collapse": "Recolher widget",
+      "noVisibleData": "Nenhum dado visível no gráfico",
       "scriptError": "Erro de script do widget: {message}"
     },
     "backgroundTasks": {
       "title": "Tarefas em segundo plano",
       "running": "{count} em execução",
       "agents": "Agentes ({count})",
+      "waiting": "Precisam de resposta ({count})",
+      "needsInput": "Precisa de resposta",
+      "unread": "Não lida",
+      "idle": "Inativa",
+      "parent": "Origem",
       "clearFinished": "Limpar concluídos",
       "collapse": "Recolher",
       "open": "Abrir {description}",
@@ -177,6 +186,7 @@
       "regionLabel": "Chat do Claudian",
       "showHistory": "Mostrar conversa",
       "move": "Mover painel de chat",
+      "resizeHeight": "Redimensionar a altura do painel de chat",
       "working": "Trabalhando…",
       "thinking": "Pensando…",
       "interrupted": "Interrompido",
@@ -281,10 +291,11 @@
       "updatePinnedFailed": "Não foi possível atualizar o conteúdo vinculado fixado"
     },
     "selectedContext": {
-      "line": "{count} linha selecionada",
-      "lines": "{count} linhas selecionadas",
-      "node": "{count} nó selecionado",
-      "nodes": "{count} nós selecionados"
+      "line": "{count} linha",
+      "lines": "{count} linhas",
+      "node": "{count} nó",
+      "nodes": "{count} nós",
+      "open": "Clique para abrir"
     },
     "questions": {
       "expiresIn": "Expira em {seconds} s",
@@ -345,6 +356,8 @@
       "enteringPlan": "Entrando no modo de planejamento",
       "planComplete": "Plano concluído",
       "messageAgent": "Enviar mensagem ao Agent",
+      "listProfiles": "Listar perfis",
+      "createSession": "Criar sessão",
       "listDestinations": "Listar destinos",
       "messageSession": "Enviar mensagem à sessão",
       "stopSession": "Parar sessão",
@@ -634,7 +647,6 @@
       "unsupportedType": "Formato de imagem não suportado.",
       "attachFailed": "Não foi possível anexar a imagem.",
       "label": "Imagem",
-      "numbered": "Imagem {number}",
       "attachment": "Imagem anexada: {name} · {size}",
       "fileNotFound": "{message} (Arquivo não encontrado)",
       "permissionDenied": "{message} (Permissão negada)",
@@ -661,6 +673,7 @@
     },
     "sessionMessage": {
       "undelivered": "Não foi possível entregar as mensagens de {senders}.",
+      "undeliveredPlugin": "Não foi possível entregar uma mensagem de outro plugin.",
       "fromLabel": "Da sessão:"
     },
     "lifecycleFeedback": {
@@ -678,6 +691,9 @@
     },
     "sessionTools": {
       "noSessions": "Nenhuma sessão",
+      "profile": "Perfil",
+      "noProfiles": "Nenhum perfil",
+      "archived": "Arquivada",
       "thisSession": "Esta sessão",
       "truncated": "Há mais sessões não exibidas",
       "recipient": "Destinatário",
@@ -687,6 +703,8 @@
       "openSession": "Abrir a sessão {sessionId}",
       "openProviderSession": "Abrir a sessão de {provider} {sessionId}",
       "sessionMissing": "Essa sessão não existe mais.",
+      "profileMention": "Perfil: {name}",
+      "profileMissing": "O perfil “{name}” não existe mais.",
       "mentionFailed": "Não foi possível mencionar a sessão \"{title}\": {reason}",
       "openFailed": "Não foi possível abrir a sessão: {message}",
       "openUnavailable": "Não é possível abrir sessões aqui.",
@@ -739,12 +757,20 @@
       "showNumber": "Mostrar número",
       "showName": "Mostrar nome",
       "showTitle": "Mostrar título",
-      "moveLeft": "Mover para a esquerda",
-      "moveRight": "Mover para a direita",
       "closeTab": "Fechar aba",
+      "newGroup": "Novo grupo",
+      "defaultGroupName": "Grupo",
+      "moveToGroup": "Mover para “{name}”",
+      "moveToAnyGroup": "Mover para",
+      "leaveGroup": "Remover do grupo",
+      "renameGroup": "Renomear grupo…",
+      "groupName": "Nome do grupo",
+      "groupTabs": "{name}, {count} aba",
+      "groupTabsPlural": "{name}, {count} abas",
+      "ungroup": "Desagrupar",
+      "closeGroup": "Fechar abas do grupo",
       "undoClose": "Desfazer",
       "undoCloseName": "Desfazer fechamento de {title}",
-      "active": "ativa",
       "needsInput": "precisa da sua resposta",
       "working": "em andamento",
       "errorReview": "interrompida por um erro, pronta para revisão",
@@ -889,9 +915,34 @@
     "followUpPlaceholder": "Peça alterações ou pressione Enter para aceitar"
   },
   "settings": {
+    "profiles": {
+      "label": "Perfil",
+      "help": "Configurações de conversa reutilizáveis. Escolha um perfil no seletor de modelos de uma nova conversa.",
+      "add": "Adicionar perfil",
+      "edit": "Editar {name}",
+      "duplicate": "Duplicar {name}",
+      "reorder": "Reordenar {name}; arraste ou use as teclas de seta",
+      "delete": "Excluir {name}",
+      "confirm": "Excluir “{name}”? As conversas associadas deixarão de usar as instruções do perfil.",
+      "title": "Editar perfil",
+      "name": "Nome",
+      "description": "Descrição",
+      "effort": "Esforço",
+      "prompt": "Instruções",
+      "hint": "Adicionadas após suas instruções personalizadas. Deixe em branco para alterar apenas as configurações acima.",
+      "required": "Insira o nome do perfil.",
+      "duplicateName": "Já existe um perfil com esse nome.",
+      "failure": "Não foi possível atualizar o perfil.",
+      "disabled": "Provedor desativado",
+      "back": "Voltar",
+      "saveCurrent": "Salvar configuração atual como perfil",
+      "manage": "Gerenciar perfis",
+      "none": "Desativa apenas as instruções do perfil"
+    },
     "tabs": {
       "general": "Geral",
       "providers": "Provedores",
+      "profiles": "Perfis",
       "skills": "Skills"
     },
     "saveFailed": "Não foi possível salvar as configurações.",
@@ -932,6 +983,10 @@
     "chatFontScale": {
       "name": "Tamanho da fonte do chat",
       "desc": "Ajusta o texto do chat em relação ao tamanho da fonte das notas. 100% corresponde às notas."
+    },
+    "colorBlindFriendlyColors": {
+      "name": "Cores para pessoas com daltonismo",
+      "desc": "Usar ciano para abas e tarefas concluídas, azul para outros indicadores de sucesso e adições e amarelo para avisos e solicitações de entrada. Erros e remoções continuam em vermelho."
     },
     "autoTitle": {
       "name": "Gerar títulos de conversa automaticamente",
@@ -1025,8 +1080,8 @@
       "desc": "Ao iniciar o Obsidian ou reabrir o Claudian, restaurar todas as abas no modo de painel único ou apenas a última aba ativa no modo de painel duplo."
     },
     "allowPluginAPIActions": {
-      "name": "Permitir que outros plugins ajam pela API de plugins",
-      "desc": "Permite que outros plugins ativados enviem prompts que chegam como se fossem seus, interrompam turnos em andamento, respondam a aprovações e perguntas, preencham rascunhos e criem ou abram sessões pela API de plugins do Claudian. A leitura de sessões e respostas continua disponível enquanto isto estiver desativado."
+      "name": "Permitir que outros plugins usem a API de plugins",
+      "desc": "Permite que outros plugins ativados leiam suas sessões e perfis, acompanhem as respostas à medida que chegam, enviem prompts que chegam como se fossem seus, interrompam turnos em andamento, respondam a aprovações e perguntas, preencham rascunhos e criem ou abram sessões pela API de plugins do Claudian. Enquanto isto estiver desativado, outros plugins não podem usar a API."
     },
     "sessionAutoArchiveAfter": {
       "name": "Arquivar sessões inativas automaticamente",

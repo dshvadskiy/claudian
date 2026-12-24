@@ -240,13 +240,18 @@ export class SessionStorage implements SessionMetadataReader {
     const {
       externalContextPaths: _externalContextPaths,
       selectedModel: rawSelectedModel,
+      selectedReasoning,
+      selectedPermissionMode,
+      selectedServiceTier,
       modelRecoverySource: rawModelRecoverySource,
       linkedContentPath: _rawLinkedContentPath,
       projectId: rawProjectId,
+      profileId: rawProfileId,
       origin: rawOrigin,
       ...metadataFields
     } = rawMetadata;
     const origin = parseConversationOrigin(rawOrigin);
+    const profileId = typeof rawProfileId === 'string' && isValidSessionMetadataId(rawProfileId) ? rawProfileId : undefined;
     const projectId = typeof rawProjectId === 'string' && isValidSessionMetadataId(rawProjectId)
       ? rawProjectId
       : undefined;
@@ -259,8 +264,17 @@ export class SessionStorage implements SessionMetadataReader {
       ...metadataFields,
       ...(metadataFields.isArchived === true && metadataFields.isPinned === true ? { isPinned: false } : {}),
       ...(selectedModel !== undefined ? { selectedModel } : {}),
+      // An invalid choice must reach provider validation, not inherit a possibly permissive default.
+      ...(selectedPermissionMode !== undefined && {
+        selectedPermissionMode: typeof selectedPermissionMode === 'string' ? selectedPermissionMode : '',
+      }),
+      ...(selectedReasoning !== undefined && {
+        selectedReasoning: typeof selectedReasoning === 'string' ? selectedReasoning : '',
+      }),
+      ...(typeof selectedServiceTier === 'string' && { selectedServiceTier }),
       ...(modelRecoverySource ? { modelRecoverySource } : {}),
       ...(linkedContent.path ? { linkedContentPath: linkedContent.path } : {}),
+      ...(profileId !== undefined ? { profileId } : {}),
       ...(projectId !== undefined ? { projectId } : {}),
       ...(origin ? { origin } : {}),
       lastActivityAt,
@@ -270,6 +284,7 @@ export class SessionStorage implements SessionMetadataReader {
       || linkedContent.needsMigration
       || (rawSelectedModel !== undefined && selectedModel === undefined)
       || (rawModelRecoverySource !== undefined && modelRecoverySource === undefined)
+      || (rawProfileId !== undefined && profileId === undefined)
       || (rawProjectId !== undefined && projectId === undefined)
       || (rawOrigin !== undefined && origin === undefined);
     const record = { metadata, needsMigration, source };

@@ -133,12 +133,21 @@
       "generating": "Visualisierung wird erstellt…",
       "frameTitle": "Interaktives Widget",
       "showSource": "Widget-Quelltext anzeigen",
+      "reset": "Widget zurücksetzen",
+      "expand": "Widget vergrößern",
+      "collapse": "Widget verkleinern",
+      "noVisibleData": "Keine Diagrammdaten sichtbar",
       "scriptError": "Skriptfehler im Widget: {message}"
     },
     "backgroundTasks": {
       "title": "Hintergrundaufgaben",
       "running": "{count} aktiv",
       "agents": "Agenten ({count})",
+      "waiting": "Eingabe erforderlich ({count})",
+      "needsInput": "Eingabe erforderlich",
+      "unread": "Ungelesen",
+      "idle": "Inaktiv",
+      "parent": "Übergeordnet",
       "clearFinished": "Abgeschlossene entfernen",
       "collapse": "Einklappen",
       "open": "{description} öffnen",
@@ -177,6 +186,7 @@
       "regionLabel": "Claudian-Chat",
       "showHistory": "Unterhaltung anzeigen",
       "move": "Chat-Bereich verschieben",
+      "resizeHeight": "Höhe des Chat-Panels anpassen",
       "working": "Arbeitet…",
       "thinking": "Denkt nach…",
       "interrupted": "Unterbrochen",
@@ -281,10 +291,11 @@
       "updatePinnedFailed": "Angeheftete verknüpfte Inhalte konnten nicht aktualisiert werden"
     },
     "selectedContext": {
-      "line": "{count} Zeile ausgewählt",
-      "lines": "{count} Zeilen ausgewählt",
-      "node": "{count} Knoten ausgewählt",
-      "nodes": "{count} Knoten ausgewählt"
+      "line": "{count} Zeile",
+      "lines": "{count} Zeilen",
+      "node": "{count} Knoten",
+      "nodes": "{count} Knoten",
+      "open": "Klicken zum Öffnen"
     },
     "questions": {
       "expiresIn": "Läuft in {seconds} s ab",
@@ -345,6 +356,8 @@
       "enteringPlan": "Planungsmodus wird gestartet",
       "planComplete": "Plan abgeschlossen",
       "messageAgent": "Agent benachrichtigen",
+      "listProfiles": "Profile auflisten",
+      "createSession": "Sitzung erstellen",
       "listDestinations": "Ziele auflisten",
       "messageSession": "Sitzung benachrichtigen",
       "stopSession": "Sitzung stoppen",
@@ -634,7 +647,6 @@
       "unsupportedType": "Nicht unterstütztes Bildformat.",
       "attachFailed": "Bild konnte nicht angehängt werden.",
       "label": "Bild",
-      "numbered": "Bild {number}",
       "attachment": "Bildanhang: {name} · {size}",
       "fileNotFound": "{message} (Datei nicht gefunden)",
       "permissionDenied": "{message} (Zugriff verweigert)",
@@ -661,6 +673,7 @@
     },
     "sessionMessage": {
       "undelivered": "Nachrichten von {senders} konnten nicht zugestellt werden.",
+      "undeliveredPlugin": "Eine Nachricht von einem anderen Plugin konnte nicht zugestellt werden.",
       "fromLabel": "Von Sitzung:"
     },
     "lifecycleFeedback": {
@@ -678,6 +691,9 @@
     },
     "sessionTools": {
       "noSessions": "Keine Sitzungen",
+      "profile": "Profil",
+      "noProfiles": "Keine Profile",
+      "archived": "Archiviert",
       "thisSession": "Diese Sitzung",
       "truncated": "Weitere Sitzungen nicht angezeigt",
       "recipient": "Empfänger",
@@ -687,6 +703,8 @@
       "openSession": "Sitzung {sessionId} öffnen",
       "openProviderSession": "{provider}-Sitzung {sessionId} öffnen",
       "sessionMissing": "Diese Sitzung existiert nicht mehr.",
+      "profileMention": "Profil: {name}",
+      "profileMissing": "Das Profil „{name}“ existiert nicht mehr.",
       "mentionFailed": "Sitzung \"{title}\" konnte nicht erwähnt werden: {reason}",
       "openFailed": "Sitzung konnte nicht geöffnet werden: {message}",
       "openUnavailable": "Sitzungen können hier nicht geöffnet werden.",
@@ -739,12 +757,20 @@
       "showNumber": "Nummer anzeigen",
       "showName": "Namen anzeigen",
       "showTitle": "Titel anzeigen",
-      "moveLeft": "Nach links verschieben",
-      "moveRight": "Nach rechts verschieben",
       "closeTab": "Tab schließen",
+      "newGroup": "Neue Gruppe",
+      "defaultGroupName": "Gruppe",
+      "moveToGroup": "In „{name}“ verschieben",
+      "moveToAnyGroup": "Verschieben nach",
+      "leaveGroup": "Aus Gruppe entfernen",
+      "renameGroup": "Gruppe umbenennen…",
+      "groupName": "Gruppenname",
+      "groupTabs": "{name}, {count} Tab",
+      "groupTabsPlural": "{name}, {count} Tabs",
+      "ungroup": "Gruppierung aufheben",
+      "closeGroup": "Tabs der Gruppe schließen",
       "undoClose": "Rückgängig",
       "undoCloseName": "Rückgängig: {title} wieder öffnen",
-      "active": "aktiv",
       "needsInput": "deine Eingabe ist erforderlich",
       "working": "in Arbeit",
       "errorReview": "mit einem Fehler beendet, zur Überprüfung bereit",
@@ -889,9 +915,34 @@
     "followUpPlaceholder": "Änderungen anfordern oder mit Enter übernehmen"
   },
   "settings": {
+    "profiles": {
+      "label": "Profil",
+      "help": "Wiederverwendbare Chat-Einstellungen. Wähle im Modellmenü eines neuen Chats ein Profil aus.",
+      "add": "Profil hinzufügen",
+      "edit": "{name} bearbeiten",
+      "duplicate": "{name} duplizieren",
+      "reorder": "{name} neu anordnen; ziehen oder die Pfeiltasten verwenden",
+      "delete": "{name} löschen",
+      "confirm": "„{name}“ löschen? Die zugehörigen Chats verwenden die Profilanweisung dann nicht mehr.",
+      "title": "Profil bearbeiten",
+      "name": "Name",
+      "description": "Beschreibung",
+      "effort": "Denkaufwand",
+      "prompt": "Profilanweisung",
+      "hint": "Wird nach den benutzerdefinierten Anweisungen eingefügt. Leer lassen, um nur die obigen Einstellungen zu ändern.",
+      "required": "Gib einen Profilnamen ein.",
+      "duplicateName": "Ein Profil mit diesem Namen existiert bereits.",
+      "failure": "Das Profil konnte nicht aktualisiert werden.",
+      "disabled": "Anbieter deaktiviert",
+      "back": "Zurück",
+      "saveCurrent": "Aktuelle Einstellungen als Profil speichern",
+      "manage": "Profile verwalten",
+      "none": "Deaktiviert nur die Profilanweisung"
+    },
     "tabs": {
       "general": "Allgemein",
       "providers": "Anbieter",
+      "profiles": "Profile",
       "skills": "Skills"
     },
     "saveFailed": "Die Einstellungen konnten nicht gespeichert werden.",
@@ -932,6 +983,10 @@
     "chatFontScale": {
       "name": "Schriftgröße im Chat",
       "desc": "Chat-Text relativ zur Schriftgröße der Notizen skalieren. 100 % entspricht den Notizen."
+    },
+    "colorBlindFriendlyColors": {
+      "name": "Farben für Menschen mit Farbsehschwäche",
+      "desc": "Abgeschlossene Tabs und erledigte Aufgaben werden türkis angezeigt, andere Erfolgsmeldungen und Ergänzungen blau, Warnungen und Eingabeaufforderungen gelb. Fehler und Löschungen bleiben rot."
     },
     "autoTitle": {
       "name": "Unterhaltungstitel automatisch generieren",
@@ -1025,8 +1080,8 @@
       "desc": "Beim Start von Obsidian oder beim erneuten Öffnen von Claudian im Einzelbereichsmodus alle Tabs und im Zwei-Spalten-Modus nur den zuletzt aktiven Tab wiederherstellen."
     },
     "allowPluginAPIActions": {
-      "name": "Anderen Plugins Aktionen über die Plugin-API erlauben",
-      "desc": "Erlaubt anderen aktivierten Plugins, über die Plugin-API von Claudian Prompts zu senden, die wie eigene Eingaben ankommen, laufende Runden zu beenden, Freigaben und Fragen zu beantworten sowie Entwürfe auszufüllen und Sitzungen zu erstellen oder zu öffnen. Sitzungen und Antworten lesen bleibt auch bei ausgeschalteter Option möglich."
+      "name": "Anderen Plugins die Nutzung der Plugin-API erlauben",
+      "desc": "Erlaubt anderen aktivierten Plugins, über die Plugin-API von Claudian deine Sitzungen und Profile zu lesen, Antworten live mitzuverfolgen, Prompts zu senden, die wie eigene Eingaben ankommen, laufende Runden zu beenden, Freigaben und Fragen zu beantworten sowie Entwürfe auszufüllen und Sitzungen zu erstellen oder zu öffnen. Bei ausgeschalteter Option können andere Plugins die API nicht nutzen."
     },
     "sessionAutoArchiveAfter": {
       "name": "Inaktive Sitzungen automatisch archivieren",

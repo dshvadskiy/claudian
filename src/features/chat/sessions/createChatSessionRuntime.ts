@@ -9,6 +9,8 @@ import { ChatSessionRuntime, type SessionIdentity } from '@/features/chat/sessio
 import { createConversationExecutionBinding } from '@/features/chat/sessions/sessionExecution';
 import { SessionMailbox } from '@/features/chat/sessions/SessionMailbox';
 import { createSessionMessageId, createSessionSideChat, SessionModel } from '@/features/chat/sessions/SessionModel';
+import { getSessionSettingsSnapshot } from '@/features/chat/sessions/sessionSettings';
+import { recordUndeliveredMessages } from '@/features/chat/sessions/undeliveredMessages';
 import { t } from '@/i18n/i18n';
 
 /** Assembles a session without any tab, component, document, or window. */
@@ -16,6 +18,7 @@ export function createChatSessionRuntime(
   plugin: ChatFeatureHost,
   identity: SessionIdentity,
   claimConversation: (id: string) => void,
+  readRevision?: (id: string) => Promise<string | null>,
 ): ChatSessionRuntime {
   const coordinator = new ChatExecutionCoordinator({
     lifecycleRegistry: plugin.providerHost.executionLifecycleRegistry,
@@ -48,11 +51,11 @@ export function createChatSessionRuntime(
         else await model.events.enqueue(event, context);
       });
     },
-    onNativeHistoryWriteChanged: writing => {
-      runtime.publish('work');
-      if (writing) return plugin.sessionRuntimes.awaitNativeHistoryBaseline(runtime);
-    },
+    onNativeHistoryWriteChanged: () => runtime.publish('work'),
+    get history() { return runtime.history; },
+    getPermissionMode: () => getSessionSettingsSnapshot(runtime, plugin).permissionMode,
     onBackgroundWorkChanged: () => runtime.publish('work'),
+    onBackgroundTurnSettled: () => runtime.mailbox?.wake(),
     // An evicted model took its automatic turns with it; a held one must not keep waiting on them.
     onBindingReleased: bindingId => runtime.peekModel?.events.discardBinding(bindingId),
     onBackgroundTasksChanged: () => runtime.publish('tasks'),
@@ -62,7 +65,7 @@ export function createChatSessionRuntime(
     onIdleRelease: () => runtime.publish('commands'),
   });
   const runtime: ChatSessionRuntime = new ChatSessionRuntime(
-    identity, coordinator, session => new SessionModel(session, plugin), claimConversation,
+    identity, coordinator, session => new SessionModel(session, plugin), claimConversation, readRevision,
   );
   runtime.installMailbox(new SessionMailbox({
     runtime,
@@ -71,8 +74,10 @@ export function createChatSessionRuntime(
       return !!target && !target.isArchived;
     },
     onDiscard: messages => {
-      const senders = [...new Set(messages.flatMap(message => message.from ?? []))].join(', ');
+      if (runtime.conversationId) recordUndeliveredMessages(plugin.app, runtime.conversationId, messages);
+      const senders = [...new Set(messages.flatMap(({ sender }) => sender.kind === 'session' ? sender.session.from : []))].join(', ');
       if (senders) new Notice(t('chat.sessionMessage.undelivered', { senders }));
+      if (messages.some(({ sender }) => sender.kind === 'user')) new Notice(t('chat.sessionMessage.undeliveredPlugin'));
     },
   }));
   runtime.installSideChat(createSessionSideChat(runtime, plugin));

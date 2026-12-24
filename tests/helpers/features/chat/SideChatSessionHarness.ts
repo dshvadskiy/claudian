@@ -24,6 +24,11 @@ export class FakeSideSession implements ProviderExecutionSession {
   cancelCalls = 0;
   /** A native task that outlives its turn (Claude background shell), which the provider keeps the process for. */
   liveNativeTask = false;
+  /** The peer can take the prompt before it confirms admission. */
+  confirmOnExecute = true;
+  beginNativeHistoryCheck?: ProviderExecutionSession['beginNativeHistoryCheck'];
+  blocksSessionMessage?: ProviderExecutionSession['blocksSessionMessage'];
+  hasBackgroundWork?: ProviderExecutionSession['hasBackgroundWork'];
   /** The live background tasks the session reports; announce changes with `background_tasks_changed`. */
   backgroundTasks: ProviderBackgroundTask[] = [];
   /** Stop requests in order; each settles through `stopResults` when one is queued. */
@@ -65,7 +70,7 @@ export class FakeSideSession implements ProviderExecutionSession {
     this.requests.push(request);
     const run = new FakeExecutionRun(this.sessionInstanceId, () => this.cancel());
     this.state = { status: 'executing', latest: run };
-    run.emit({ accepted: true, type: 'turn_started' });
+    if (this.confirmOnExecute) run.emit({ accepted: true, type: 'turn_started' });
     this.onExecute(request);
     return run;
   }

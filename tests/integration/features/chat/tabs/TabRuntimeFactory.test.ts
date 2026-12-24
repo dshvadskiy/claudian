@@ -29,6 +29,7 @@ import { createChatSessionRuntime } from '@/features/chat/sessions/createChatSes
 import { type ForkSourceOwner,handleForkRequest } from '@/features/chat/sessions/SessionForkSource';
 import { getSessionProviderId } from '@/features/chat/sessions/sessionProvider';
 import { SessionRuntimePool } from '@/features/chat/sessions/SessionRuntimePool';
+import { getSessionSettingsSnapshot } from '@/features/chat/sessions/sessionSettings';
 import {
   destroyTab,
   drainTabForShutdownSnapshot,
@@ -1476,6 +1477,7 @@ describe('Tab provider execution ownership', () => {
       containerEl: document.createElement('div'),
       conversation,
     }, { startNewConversation });
+    await tab.session.runtime.model.hydrate();
     tab.dom.inputEl.value = '/clear\nExplain this command';
 
     await tab.controllers.inputController.sendMessage();
@@ -1568,7 +1570,8 @@ describe('Tab provider execution ownership', () => {
     selectionController['storedSelection'] = {
       kind: 'preview',
       domRanges: [],
-      highlightGate: null,
+      host: document.body,
+      hideHighlight: null,
       handoffUntil: null,
       lineCount: 1,
       notePath: 'note.md',
@@ -1577,7 +1580,7 @@ describe('Tab provider execution ownership', () => {
     selectionController['updateIndicator']();
 
     expect(tab.session.isUserClaimed).toBe(false);
-    fireEvent.click(within(tab.dom.contextRowEl).getByRole('button', { name: 'Remove 1 line selected' }));
+    fireEvent.click(within(tab.dom.contextRowEl).getByRole('button', { name: 'Remove note, 1 line' }));
 
     expect(tab.lifecycleState).toBe('provisional');
     expect(tab.session.isUserClaimed).toBe(true);
@@ -2257,7 +2260,7 @@ describe('Tab provider execution ownership', () => {
     });
 
     expect(plugin.settings.permissionMode).toBe('manual');
-    expect(yoloTab.session.runtime.providerSelections.get('claude')?.permissionMode).toBe('yolo');
+    expect(getSessionSettingsSnapshot(yoloTab.session.runtime, plugin).permissionMode).toBe('yolo');
   });
 
   it('updates permission settings for an unbound tab', async () => {

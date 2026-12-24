@@ -1,8 +1,24 @@
 /* Type scale: one design pixel at Obsidian's default 16px note text, so chat sizes follow the note font size.
    Defined beside Obsidian's own body token so surfaces mounted on document.body resolve it too.
-   --claudian-font-scale is the user's chat font size setting, set on each window's body by ChatFontScale. */
+   --claudian-font-scale is the user's chat font size setting, set on each window's body by WindowAppearance. */
 body {
   --claudian-font-px: calc(var(--font-text-size) / 16 * var(--claudian-font-scale, 1));
+}
+
+/* Each consumer falls back to its original theme token or tint when the setting is off. */
+body.claudian-color-blind-friendly {
+  /* Finished tabs and to-dos sit beside the accent, which marks the current tab and in-progress to-dos. */
+  --claudian-completed: var(--color-cyan);
+  --claudian-success: var(--color-blue);
+  --claudian-success-rgb: var(--color-blue-rgb);
+  --claudian-warning: var(--color-yellow);
+  --claudian-warning-rgb: var(--color-yellow-rgb);
+  --claudian-warning-text: var(--claudian-warning);
+}
+
+body.theme-light.claudian-color-blind-friendly {
+  /* Tab badges stay yellow; warning text and icons sit directly on light surfaces and need more contrast. */
+  --claudian-warning-text: color-mix(in srgb, var(--claudian-warning) 55%, black);
 }
 
 /* Brand & semantic color tokens */
@@ -60,7 +76,8 @@ body.theme-light .claudian-inline-menu-layer {
 .claudian-inline-input-container[data-provider="claude"],
 .claudian-inline-menu-layer[data-provider="claude"],
 .claudian-model-provider-tab[data-provider="claude"],
-.claudian-settings-provider-tab[data-provider="claude"] {
+.claudian-settings-provider-tab[data-provider="claude"],
+.claudian-profile-icon[data-provider="claude"] {
   --claudian-brand: var(--claudian-brand-claude);
   --claudian-brand-rgb: var(--claudian-brand-claude-rgb);
   --claudian-provider-logo: var(--claudian-brand-claude);
@@ -70,7 +87,8 @@ body.theme-light .claudian-inline-menu-layer {
 .claudian-inline-input-container[data-provider="codex"],
 .claudian-inline-menu-layer[data-provider="codex"],
 .claudian-model-provider-tab[data-provider="codex"],
-.claudian-settings-provider-tab[data-provider="codex"] {
+.claudian-settings-provider-tab[data-provider="codex"],
+.claudian-profile-icon[data-provider="codex"] {
   --claudian-brand: var(--claudian-brand-codex);
   --claudian-brand-rgb: var(--claudian-brand-codex-rgb);
   --claudian-provider-logo: var(--claudian-brand-codex);
@@ -80,7 +98,8 @@ body.theme-light .claudian-inline-menu-layer {
 .claudian-inline-input-container[data-provider="opencode"],
 .claudian-inline-menu-layer[data-provider="opencode"],
 .claudian-model-provider-tab[data-provider="opencode"],
-.claudian-settings-provider-tab[data-provider="opencode"] {
+.claudian-settings-provider-tab[data-provider="opencode"],
+.claudian-profile-icon[data-provider="opencode"] {
   --claudian-brand: var(--claudian-brand-opencode);
   --claudian-brand-rgb: var(--claudian-brand-opencode-rgb);
   --claudian-provider-logo: var(--claudian-brand-opencode);
@@ -90,7 +109,8 @@ body.theme-light .claudian-inline-menu-layer {
 .claudian-inline-input-container[data-provider="pi"],
 .claudian-inline-menu-layer[data-provider="pi"],
 .claudian-model-provider-tab[data-provider="pi"],
-.claudian-settings-provider-tab[data-provider="pi"] {
+.claudian-settings-provider-tab[data-provider="pi"],
+.claudian-profile-icon[data-provider="pi"] {
   --claudian-brand: var(--claudian-brand-pi);
   --claudian-brand-rgb: var(--claudian-brand-pi-rgb);
   --claudian-provider-logo: var(--claudian-brand-pi);
@@ -100,7 +120,8 @@ body.theme-light .claudian-inline-menu-layer {
 .claudian-inline-input-container[data-provider="grok"],
 .claudian-inline-menu-layer[data-provider="grok"],
 .claudian-model-provider-tab[data-provider="grok"],
-.claudian-settings-provider-tab[data-provider="grok"] {
+.claudian-settings-provider-tab[data-provider="grok"],
+.claudian-profile-icon[data-provider="grok"] {
   --claudian-brand: var(--claudian-brand-grok);
   --claudian-brand-rgb: var(--claudian-brand-grok-rgb);
   --claudian-provider-logo: var(--claudian-brand-grok);
@@ -110,7 +131,8 @@ body.theme-light .claudian-inline-menu-layer {
 .claudian-inline-input-container[data-provider="antigravity"],
 .claudian-inline-menu-layer[data-provider="antigravity"],
 .claudian-model-provider-tab[data-provider="antigravity"],
-.claudian-settings-provider-tab[data-provider="antigravity"] {
+.claudian-settings-provider-tab[data-provider="antigravity"],
+.claudian-profile-icon[data-provider="antigravity"] {
   /* Antigravity blue marks only its logo; its other accents read as normal text. */
   --claudian-brand: var(--claudian-brand-neutral);
   --claudian-brand-rgb: var(--claudian-brand-neutral-rgb);
@@ -121,7 +143,8 @@ body.theme-light .claudian-inline-menu-layer {
 .claudian-inline-input-container[data-provider="deepseek"],
 .claudian-inline-menu-layer[data-provider="deepseek"],
 .claudian-model-provider-tab[data-provider="deepseek"],
-.claudian-settings-provider-tab[data-provider="deepseek"] {
+.claudian-settings-provider-tab[data-provider="deepseek"],
+.claudian-profile-icon[data-provider="deepseek"] {
   /* DeepSeek blue marks only its logo; its other accents read as normal text. */
   --claudian-brand: var(--claudian-brand-neutral);
   --claudian-brand-rgb: var(--claudian-brand-neutral-rgb);

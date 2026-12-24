@@ -178,11 +178,22 @@ it('shows a script error the widget reports', async () => {
   const [frame] = widgetFrames();
   postFromFrame(frame, { claudianWidget: 1, type: 'error', message: 'draw is not defined' });
   expect(within(host).getByText(/draw is not defined/)).toBeDefined();
+  fireEvent.click(within(host).getByRole('button', { name: 'Retry' }));
+  const [retry] = widgetFrames();
+  expect(retry).not.toBe(frame);
+  postFromFrame(retry, { claudianWidget: 1, type: 'ready' });
+  expect(within(host).queryByRole('alert')).toBeNull();
 });
 
 it('toggles between the widget and its accessible source', async () => {
   await renderer.renderContent(host, widgetFence, { widgets: true });
   const [frame] = widgetFrames();
+  postFromFrame(frame, { claudianWidget: 1, type: 'ready' });
+  postFromFrame(frame, { claudianWidget: 1, type: 'rendered' });
+  const controls = within(host).getAllByRole('button').map(button => button.getAttribute('aria-label'));
+  expect(controls).toEqual([
+    'Reset widget', 'Show widget source', ...(typeof host.showPopover === 'function' ? ['Expand widget'] : []),
+  ]);
   const toggle = within(host).getByRole('button', { name: 'Show widget source' });
   expect(toggle.getAttribute('type')).toBe('button');
   expect(toggle.getAttribute('aria-pressed')).toBe('false');
@@ -227,6 +238,7 @@ function contentMessage(html: string, final: boolean, libraries: unknown[] = [])
 
 it('grows a streaming widget in place and runs its scripts once, when its fence closes', async () => {
   const partial = '<div id="chart">$5 to $10</div>\n<scr';
+  const body = partial + 'ipt>draw()</script>';
   await renderer.renderStreamingContent(host, `Intro\n\n${chartOpener}\n<div id="ch`, STREAMING);
   const [frame] = widgetFrames();
   expect(frame.title).toBe('Chart');
@@ -243,16 +255,16 @@ it('grows a streaming widget in place and runs its scripts once, when its fence 
   expect(post).toHaveBeenLastCalledWith(contentMessage(partial, false), '*');
   expect(within(host).getByText('Generating visual…')).toBe(cue);
 
-  const fence = `${chartOpener}\n${widgetBody}\n\`\`\``;
+  const fence = `${chartOpener}\n${body}\n\`\`\``;
   // A closer counts once its line ends: until then it could still turn into body text.
   await renderer.renderStreamingContent(host, `Intro\n\n${fence}`, STREAMING);
-  expect(post).toHaveBeenLastCalledWith(contentMessage(`${widgetBody}\n\`\`\``, false), '*');
+  expect(post).toHaveBeenLastCalledWith(contentMessage(`${body}\n\`\`\``, false), '*');
   await renderer.renderStreamingContent(host, `Intro\n\n${fence}\n`, STREAMING);
   expect(within(host).queryByText('Generating visual…')).toBeNull();
   expect(frame.closest('[aria-busy="true"]')).toBeNull();
   expect(post).toHaveBeenCalledTimes(3);
-  expect(post).toHaveBeenLastCalledWith(contentMessage(widgetBody, true, [expect.stringMatching(/Chart\.js v4/)]), '*');
-  expect(host.querySelector('.claudian-widget-source code')?.textContent).toBe(widgetBody);
+  expect(post).toHaveBeenLastCalledWith(contentMessage(body, true, [expect.stringMatching(/Chart\.js v4/)]), '*');
+  expect(host.querySelector('.claudian-widget-source code')?.textContent).toBe(body);
 
   await renderer.renderStreamingContent(host, `Intro\n\n${fence}\n\nDone`, STREAMING);
   await renderer.finishStreamingContent(host, `Intro\n\n${fence}\n\nDone.`, { widgets: true });
@@ -276,7 +288,7 @@ it.each(['', 'Intro\n\n'])('finalizes a widget delivered in one snapshot ending 
 });
 
 it('keeps a widget whose fence closed and was followed in the same update', async () => {
-  await renderer.renderStreamingContent(host, `${chartOpener}\n<div>`, STREAMING);
+  await renderer.renderStreamingContent(host, `${chartOpener}\n<div`, STREAMING);
   const [frame] = widgetFrames();
   const post = vi.spyOn(frame.contentWindow!, 'postMessage');
   postFromFrame(frame, { claudianWidget: 1, type: 'ready' });
@@ -315,6 +327,25 @@ it.each([true, false])('previews consecutive widgets with a separately streamed 
   await renderer.renderStreamingContent(host, first + '\n' + chartOpener + '\n<div>', STREAMING);
   expect(widgetFrames()[0]).toBe(frame);
   expect(within(host).getByTitle('Chart').localName).toBe('iframe');
+});
+
+it.each([true, false])('keeps positional preview state only when the same fence grows (append %s)', async append => {
+  const tabs = '<div class="w-tabs"><section data-tab="A">One</section><section data-tab="B">Two</section></div>';
+  const slider = '<script>widget.slider({label:"Rate",value:6.5,step:0.5}, n => ({label:"Rate",value:n}))</script>';
+  const opener = '~~~claudian-widget\n';
+  await renderer.renderStreamingContent(host, opener + tabs, STREAMING);
+  const [preview] = widgetFrames();
+  const previewPost = vi.spyOn(preview.contentWindow!, 'postMessage');
+  postFromFrame(preview, { claudianWidget: 1, type: 'ready' });
+  postFromFrame(preview, { claudianWidget: 1, type: 'state', values: [1] });
+  const body = (append ? tabs : '') + slider;
+  await renderer.finishStreamingContent(host, opener + body + '\n~~~', { widgets: true });
+  const [frame] = widgetFrames();
+  expect(preview.isConnected).toBe(append);
+  const post = append ? previewPost : vi.spyOn(frame.contentWindow!, 'postMessage');
+  if (!append) postFromFrame(frame, { claudianWidget: 1, type: 'ready' });
+  const content = contentMessage(body, true);
+  expect(post).toHaveBeenLastCalledWith(append ? { ...content, values: [1] } : content, '*');
 });
 
 it('replaces a closed widget when a corrected snapshot changes its body under the same opener', async () => {
@@ -424,67 +455,67 @@ it.each([
 
 describe('in a long chat', () => {
   const chartFence = (title: string) => `${chartOpener}\n<p>${title}</p>\n\`\`\``.replace('"Chart"', `"${title}"`);
-  const container = (frame: HTMLIFrameElement) => frame.closest<HTMLElement>('.claudian-widget')!;
-  const loaded = (frame: HTMLIFrameElement) => frame.hasAttribute('srcdoc');
+  function show(widget: HTMLElement): HTMLIFrameElement {
+    triggerIntersection(widget, true);
+    const [frame] = widgetFrames(widget);
+    expect(frame.hasAttribute('srcdoc')).toBe(true);
+    return frame;
+  }
 
   beforeEach(() => { vi.stubGlobal('IntersectionObserver', ControlledIntersectionObserver); });
   afterEach(() => { resetIntersectionObservers(); vi.unstubAllGlobals(); });
 
-  async function renderWidgets(count: number): Promise<HTMLIFrameElement[]> {
+  async function renderWidgets(count: number): Promise<HTMLElement[]> {
     for (let index = 0; index < count; index++) {
       await renderer.renderContent(host.createDiv(), chartFence(`W${index}`), { widgets: true });
     }
-    return widgetFrames();
+    const widgets = Array.from(host.querySelectorAll<HTMLElement>('.claudian-widget'));
+    expect(widgets).toHaveLength(count);
+    expect(widgetFrames()).toHaveLength(0);
+    return widgets;
   }
 
   it('sends a widget that streamed while off-screen its whole body once it loads', async () => {
     const fence = chartFence('Late');
     await renderer.renderStreamingContent(host, fence.slice(0, -10), STREAMING);
     await renderer.renderStreamingContent(host, `${fence}\n`, STREAMING);
-    const [frame] = widgetFrames();
-    expect(loaded(frame)).toBe(false);
+    expect(widgetFrames()).toHaveLength(0);
+    const frame = show(host.querySelector<HTMLElement>('.claudian-widget')!);
     const post = vi.spyOn(frame.contentWindow!, 'postMessage');
-    postFromFrame(frame, { claudianWidget: 1, type: 'ready' });
-    expect(post).not.toHaveBeenCalled();
-    triggerIntersection(container(frame), true);
-    expect(loaded(frame)).toBe(true);
     postFromFrame(frame, { claudianWidget: 1, type: 'ready' });
     expect(post).toHaveBeenCalledTimes(1);
     expect(post).toHaveBeenCalledWith(contentMessage('<p>Late</p>', true, [expect.any(String)]), '*');
   });
 
   it(`unloads the least recently seen off-screen widgets beyond ${LIVE_WIDGET_CAP}, keeping their place`, async () => {
-    const frames = await renderWidgets(LIVE_WIDGET_CAP + 2);
-    for (const frame of frames) triggerIntersection(container(frame), true);
+    const widgets = await renderWidgets(LIVE_WIDGET_CAP + 2);
+    const frames = widgets.map(show);
     postFromFrame(frames[0], { claudianWidget: 1, type: 'height', value: 240 });
     // Visible widgets always run, however many there are.
-    expect(frames.every(loaded)).toBe(true);
+    expect(widgetFrames()).toHaveLength(frames.length);
 
     const unloadedWindow = frames[0].contentWindow;
-    for (const frame of frames.slice(0, 3)) triggerIntersection(container(frame), false);
-    // An unloaded widget's documents go with its element; an empty one keeps its height and position.
-    const current = widgetFrames();
-    expect(current.map(loaded)).toEqual(frames.map((_, index) => index >= 2));
-    expect(current.slice(2)).toEqual(frames.slice(2));
+    for (const widget of widgets.slice(0, 3)) triggerIntersection(widget, false);
+    expect(widgetFrames()).toEqual(frames.slice(2));
     expect(frames[0].isConnected).toBe(false);
-    expect(current[0].style.getPropertyValue('--claudian-widget-height')).toBe('240px');
+    const placeholder = widgets[0].querySelector<HTMLElement>('.claudian-widget-frame')!;
+    expect(placeholder.style.getPropertyValue('--claudian-widget-height')).toBe('240px');
 
-    // Messages queued by the unloaded documents are ignored.
-    const post = vi.spyOn(current[0].contentWindow!, 'postMessage');
-    postFromFrame(current[0], { claudianWidget: 1, type: 'ready' }, unloadedWindow);
-    postFromFrame(current[0], { claudianWidget: 1, type: 'ready' });
+    // Scrolling back restores its height and body, making room from the next least recently seen.
+    const restored = show(widgets[0]);
+    expect(restored.style.getPropertyValue('--claudian-widget-height')).toBe('240px');
+    expect(widgetFrames()).toEqual([restored, ...frames.slice(3)]);
+    const post = vi.spyOn(restored.contentWindow!, 'postMessage');
+    postFromFrame(restored, { claudianWidget: 1, type: 'ready' }, unloadedWindow);
     expect(post).not.toHaveBeenCalled();
-
-    // Scrolling back restores it with its final body and libraries, making room from the next least recently seen.
-    triggerIntersection(container(current[0]), true);
-    expect(widgetFrames().map(loaded).slice(0, 3)).toEqual([true, false, false]);
-    postFromFrame(current[0], { claudianWidget: 1, type: 'ready' });
+    postFromFrame(restored, { claudianWidget: 1, type: 'ready' });
+    expect(post).toHaveBeenCalledTimes(1);
     expect(post).toHaveBeenCalledWith(contentMessage('<p>W0</p>', true, [expect.any(String)]), '*');
   });
 
   it('reloads running widgets when the theme changes, and only then', async () => {
-    const [shown, unseen] = await renderWidgets(2);
-    triggerIntersection(container(shown), true);
+    const [first, unseen] = await renderWidgets(2);
+    const shown = show(first);
     shown.focus();
     expect(document.activeElement).toBe(shown);
     const shell = shown.srcdoc;
@@ -499,25 +530,22 @@ describe('in a long chat', () => {
     postFromFrame(shown, { claudianWidget: 1, type: 'height', value: 240 });
     workspace.trigger('css-change');
     // A fresh frame element takes the new scheme, keeping the widget's place and height.
-    const [reloaded, stillUnseen] = widgetFrames();
+    const [reloaded] = widgetFrames();
     expect(reloaded).not.toBe(shown);
-    expect(document.activeElement).toBe(within(container(reloaded)).getByRole('button', { name: 'Show widget source' }));
-    expect(stillUnseen).toBe(unseen);
+    expect(document.activeElement).toBe(within(first).getByRole('button', { name: 'Show widget source' }));
     expect(reloaded.srcdoc).not.toBe(shell);
     expect(reloaded.classList.contains('claudian-widget-frame--dark')).toBe(true);
     expect(reloaded.style.getPropertyValue('--claudian-widget-height')).toBe('240px');
-    expect(loaded(unseen)).toBe(false);
-    triggerIntersection(container(unseen), true);
-    expect(unseen.classList.contains('claudian-widget-frame--dark')).toBe(true);
+    expect(widgetFrames(unseen)).toHaveLength(0);
+    expect(show(unseen).classList.contains('claudian-widget-frame--dark')).toBe(true);
     const post = vi.spyOn(reloaded.contentWindow!, 'postMessage');
     postFromFrame(reloaded, { claudianWidget: 1, type: 'ready' });
     expect(post).toHaveBeenCalledWith(contentMessage('<p>W0</p>', true, [expect.any(String)]), '*');
   });
 
   it('keeps answering, observing and theming widgets after the transcript moves to another window', async () => {
-    const [frame] = await renderWidgets(1);
-    const widget = container(frame);
-    triggerIntersection(widget, true);
+    const [widget] = await renderWidgets(1);
+    show(widget);
     const [original] = intersectionObserversOf(widget);
     const popout = createPopoutDocument();
     Object.assign(popout.defaultView!, { IntersectionObserver: ControlledIntersectionObserver });
@@ -539,13 +567,15 @@ describe('in a long chat', () => {
   });
 
   it('unloads the widget that left the viewport longest ago, not the one seen first', async () => {
-    const frames = await renderWidgets(LIVE_WIDGET_CAP + 1);
-    for (const frame of frames.slice(0, LIVE_WIDGET_CAP)) triggerIntersection(container(frame), true);
+    const widgets = await renderWidgets(LIVE_WIDGET_CAP + 1);
+    const frames = widgets.slice(0, LIVE_WIDGET_CAP).map(show);
     // Scrolling back up: the second widget leaves the viewport before the first.
-    triggerIntersection(container(frames[1]), false);
-    triggerIntersection(container(frames[0]), false);
-    triggerIntersection(container(frames[LIVE_WIDGET_CAP]), true);
-    expect(widgetFrames().map(loaded).slice(0, 2)).toEqual([true, false]);
+    triggerIntersection(widgets[1], false);
+    triggerIntersection(widgets[0], false);
+    show(widgets[LIVE_WIDGET_CAP]);
+    expect(widgetFrames(widgets[0])[0]).toBe(frames[0]);
+    expect(widgetFrames(widgets[1])).toHaveLength(0);
+    expect(widgetFrames(widgets[2])[0]).toBe(frames[2]);
   });
 
   it('observes nothing for replies without widgets', async () => {
@@ -555,4 +585,74 @@ describe('in a long chat', () => {
     await renderWidgets(1);
     expect(listen.mock.calls.some(([type]) => type === 'message')).toBe(true);
   });
+});
+
+it('shows the controls of the one widget whose frame last reported the pointer, until it leaves', async () => {
+  await renderer.renderContent(host, `${widgetFence}\n\n${widgetFence}`, { widgets: true });
+  const [frame, other] = widgetFrames();
+  const hovered = () => Array.from(host.querySelectorAll('.claudian-widget'), widget => widget.classList.contains('claudian-widget--hovered'));
+  const point = (value: unknown, from = frame, source?: MessageEventSource | null) =>
+    postFromFrame(from, { claudianWidget: 1, type: 'hover', value }, source);
+  point(true, frame, window);
+  point('yes');
+  expect(hovered()).toEqual([false, false]);
+  point(true);
+  expect(hovered()).toEqual([true, false]);
+  // The pointer can go straight from one frame to the next, and the first may say so late or never.
+  point(true, other);
+  expect(hovered()).toEqual([false, true]);
+  point(false);
+  expect(hovered()).toEqual([false, true]);
+  point(false, other);
+  expect(hovered()).toEqual([false, false]);
+  // The page sees the pointer only outside every frame.
+  point(true);
+  fireEvent.pointerMove(document.body);
+  expect(hovered()).toEqual([false, false]);
+  point(true);
+  postFromFrame(frame, { claudianWidget: 1, type: 'rendered' });
+  fireEvent.click(within(host).getAllByRole('button', { name: 'Reset widget' })[0]);
+  expect(hovered()).toEqual([false, false]);
+});
+
+it('tells a frame that starts while its widget is expanded to use the room, and leaves other frames alone', async () => {
+  await renderer.renderContent(host, widgetFence, { widgets: true });
+  const [frame] = widgetFrames();
+  const post = vi.spyOn(frame.contentWindow!, 'postMessage');
+  const expanded = { claudianWidget: 1, type: 'expanded', value: true };
+  postFromFrame(frame, { claudianWidget: 1, type: 'ready' });
+  postFromFrame(frame, { claudianWidget: 1, type: 'rendered' });
+  expect(post).not.toHaveBeenCalledWith(expanded, '*');
+
+  // jsdom cannot open a popover; the attribute is what an open one carries.
+  host.querySelector('.claudian-widget')!.setAttribute('popover', 'auto');
+  // Rendering the final body replaces the document that heard an earlier message.
+  for (const type of ['ready', 'rendered']) {
+    post.mockClear();
+    postFromFrame(frame, { claudianWidget: 1, type });
+    expect(post).toHaveBeenCalledWith(expanded, '*');
+  }
+});
+
+it('restores only numeric helper state from the current frame and clears it on reset', async () => {
+  await renderer.renderContent(host, widgetFence, { widgets: true });
+  const [frame] = widgetFrames();
+  postFromFrame(frame, { claudianWidget: 1, type: 'ready' });
+  postFromFrame(frame, { claudianWidget: 1, type: 'state', values: [1, 4.5] });
+  postFromFrame(frame, { claudianWidget: 1, type: 'state', values: ['bad'] });
+  postFromFrame(frame, { claudianWidget: 1, type: 'state', values: Array(129).fill(0) });
+  postFromFrame(frame, { claudianWidget: 1, type: 'state', values: [2] }, window);
+  const post = vi.spyOn(frame.contentWindow!, 'postMessage');
+  postFromFrame(frame, { claudianWidget: 1, type: 'ready' });
+  expect(post).toHaveBeenCalledWith({ ...contentMessage(widgetBody, true), values: [1, 4.5] }, '*');
+  const reset = within(host).getByRole<HTMLButtonElement>('button', { name: 'Reset widget' });
+  expect(reset.disabled).toBe(true);
+  postFromFrame(frame, { claudianWidget: 1, type: 'rendered' });
+  expect(reset.disabled).toBe(false);
+  fireEvent.click(reset);
+  const [fresh] = widgetFrames();
+  expect(fresh).not.toBe(frame);
+  const send = vi.spyOn(fresh.contentWindow!, 'postMessage');
+  postFromFrame(fresh, { claudianWidget: 1, type: 'ready' });
+  expect(send).toHaveBeenCalledWith(contentMessage(widgetBody, true), '*');
 });

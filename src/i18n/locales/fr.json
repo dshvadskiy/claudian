@@ -133,12 +133,21 @@
       "generating": "Création du visuel…",
       "frameTitle": "Widget interactif",
       "showSource": "Afficher la source du widget",
+      "reset": "Réinitialiser le widget",
+      "expand": "Agrandir le widget",
+      "collapse": "Réduire le widget",
+      "noVisibleData": "Aucune donnée visible dans le graphique",
       "scriptError": "Erreur de script du widget : {message}"
     },
     "backgroundTasks": {
       "title": "Tâches en arrière-plan",
       "running": "{count} en cours",
       "agents": "Agents ({count})",
+      "waiting": "Saisie requise ({count})",
+      "needsInput": "Saisie requise",
+      "unread": "Non lu",
+      "idle": "Inactive",
+      "parent": "Parente",
       "clearFinished": "Effacer les terminés",
       "collapse": "Réduire",
       "open": "Ouvrir {description}",
@@ -177,6 +186,7 @@
       "regionLabel": "Chat Claudian",
       "showHistory": "Afficher la conversation",
       "move": "Déplacer le panneau de conversation",
+      "resizeHeight": "Redimensionner la hauteur du panneau de chat",
       "working": "En cours…",
       "thinking": "Réflexion…",
       "interrupted": "Interrompu",
@@ -281,10 +291,11 @@
       "updatePinnedFailed": "Impossible de mettre à jour les contenus liés épinglés"
     },
     "selectedContext": {
-      "line": "{count} ligne sélectionnée",
-      "lines": "{count} lignes sélectionnées",
-      "node": "{count} nœud sélectionné",
-      "nodes": "{count} nœuds sélectionnés"
+      "line": "{count} ligne",
+      "lines": "{count} lignes",
+      "node": "{count} nœud",
+      "nodes": "{count} nœuds",
+      "open": "Cliquer pour ouvrir"
     },
     "questions": {
       "expiresIn": "Expire dans {seconds} s",
@@ -345,6 +356,8 @@
       "enteringPlan": "Passage en mode planification",
       "planComplete": "Plan terminé",
       "messageAgent": "Envoyer un message à l’Agent",
+      "listProfiles": "Lister les profils",
+      "createSession": "Créer une session",
       "listDestinations": "Lister les destinations",
       "messageSession": "Envoyer un message à la session",
       "stopSession": "Arrêter la session",
@@ -634,7 +647,6 @@
       "unsupportedType": "Format d’image non pris en charge.",
       "attachFailed": "Impossible de joindre l’image.",
       "label": "Image",
-      "numbered": "Image {number}",
       "attachment": "Image jointe : {name} · {size}",
       "fileNotFound": "{message} (Fichier introuvable)",
       "permissionDenied": "{message} (Accès refusé)",
@@ -661,6 +673,7 @@
     },
     "sessionMessage": {
       "undelivered": "Les messages de {senders} n’ont pas pu être remis.",
+      "undeliveredPlugin": "Un message d’un autre plugin n’a pas pu être remis.",
       "fromLabel": "De la session :"
     },
     "lifecycleFeedback": {
@@ -678,6 +691,9 @@
     },
     "sessionTools": {
       "noSessions": "Aucune session",
+      "profile": "Profil",
+      "noProfiles": "Aucun profil",
+      "archived": "Archivée",
       "thisSession": "Cette session",
       "truncated": "D’autres sessions ne sont pas affichées",
       "recipient": "Destinataire",
@@ -687,6 +703,8 @@
       "openSession": "Ouvrir la session {sessionId}",
       "openProviderSession": "Ouvrir la session {provider} {sessionId}",
       "sessionMissing": "Cette session n’existe plus.",
+      "profileMention": "Profil : {name}",
+      "profileMissing": "Le profil « {name} » n’existe plus.",
       "mentionFailed": "Impossible de mentionner la session « {title} » : {reason}",
       "openFailed": "Impossible d’ouvrir la session : {message}",
       "openUnavailable": "Les sessions ne peuvent pas être ouvertes ici.",
@@ -739,12 +757,20 @@
       "showNumber": "Afficher le numéro",
       "showName": "Afficher le nom",
       "showTitle": "Afficher le titre",
-      "moveLeft": "Déplacer vers la gauche",
-      "moveRight": "Déplacer vers la droite",
       "closeTab": "Fermer l’onglet",
+      "newGroup": "Nouveau groupe",
+      "defaultGroupName": "Groupe",
+      "moveToGroup": "Déplacer vers « {name} »",
+      "moveToAnyGroup": "Déplacer vers",
+      "leaveGroup": "Retirer du groupe",
+      "renameGroup": "Renommer le groupe…",
+      "groupName": "Nom du groupe",
+      "groupTabs": "{name}, {count} onglet",
+      "groupTabsPlural": "{name}, {count} onglets",
+      "ungroup": "Dissocier",
+      "closeGroup": "Fermer les onglets du groupe",
       "undoClose": "Annuler",
       "undoCloseName": "Annuler la fermeture de {title}",
-      "active": "actif",
       "needsInput": "nécessite votre intervention",
       "working": "en cours",
       "errorReview": "arrêté à la suite d’une erreur, prêt à être examiné",
@@ -889,9 +915,34 @@
     "followUpPlaceholder": "Demandez des modifications ou appuyez sur Entrée pour accepter"
   },
   "settings": {
+    "profiles": {
+      "label": "Profil",
+      "help": "Configurations de discussion réutilisables. Choisissez un profil dans le sélecteur de modèle d’une nouvelle discussion.",
+      "add": "Ajouter un profil",
+      "edit": "Modifier {name}",
+      "duplicate": "Dupliquer {name}",
+      "reorder": "Réordonner {name} ; faites glisser ou utilisez les touches fléchées",
+      "delete": "Supprimer {name}",
+      "confirm": "Supprimer « {name} » ? Les discussions associées n’utiliseront plus les instructions du profil.",
+      "title": "Modifier le profil",
+      "name": "Nom",
+      "description": "Description",
+      "effort": "Effort",
+      "prompt": "Instructions",
+      "hint": "Ajoutées après vos instructions personnalisées. Laissez ce champ vide pour ne changer que les réglages ci-dessus.",
+      "required": "Saisissez un nom de profil.",
+      "duplicateName": "Un profil porte déjà ce nom.",
+      "failure": "Impossible de mettre à jour le profil.",
+      "disabled": "Fournisseur désactivé",
+      "back": "Retour",
+      "saveCurrent": "Enregistrer la configuration actuelle comme profil",
+      "manage": "Gérer les profils",
+      "none": "Désactive uniquement les instructions du profil"
+    },
     "tabs": {
       "general": "Général",
       "providers": "Fournisseurs",
+      "profiles": "Profils",
       "skills": "Skills"
     },
     "saveFailed": "Impossible d’enregistrer les paramètres.",
@@ -932,6 +983,10 @@
     "chatFontScale": {
       "name": "Taille de police du chat",
       "desc": "Ajuste le texte du chat par rapport à la taille de police des notes. 100 % correspond aux notes."
+    },
+    "colorBlindFriendlyColors": {
+      "name": "Couleurs adaptées au daltonisme",
+      "desc": "Afficher en cyan les onglets et les tâches terminés, en bleu les autres réussites et les ajouts, et en jaune les avertissements et les demandes de saisie. Les erreurs et les suppressions restent en rouge."
     },
     "autoTitle": {
       "name": "Générer automatiquement les titres de conversation",
@@ -1025,8 +1080,8 @@
       "desc": "Au démarrage d’Obsidian ou à la réouverture de Claudian, restaurer tous les onglets en mode volet unique ou uniquement le dernier onglet actif en mode double volet."
     },
     "allowPluginAPIActions": {
-      "name": "Autoriser les autres plugins à agir via l'API de plugin",
-      "desc": "Permet aux autres plugins activés d'envoyer des instructions qui arrivent comme les vôtres, d'arrêter les tours en cours, de répondre aux approbations et aux questions, de préremplir des brouillons et de créer ou d'ouvrir des sessions via l'API de plugin de Claudian. La lecture des sessions et des réponses reste disponible lorsque cette option est désactivée."
+      "name": "Autoriser les autres plugins à utiliser l'API de plugin",
+      "desc": "Permet aux autres plugins activés de lire vos sessions et profils, de suivre les réponses à mesure qu'elles arrivent, d'envoyer des instructions qui arrivent comme les vôtres, d'arrêter les tours en cours, de répondre aux approbations et aux questions, de préremplir des brouillons et de créer ou d'ouvrir des sessions via l'API de plugin de Claudian. Lorsque cette option est désactivée, les autres plugins ne peuvent pas utiliser l'API."
     },
     "sessionAutoArchiveAfter": {
       "name": "Archiver automatiquement les sessions inactives",

@@ -1,5 +1,6 @@
 import type { ProviderId } from '@/core/providers/types';
 import type {
+  ConversationMatchFields,
   ConversationMeta,
   ConversationSummary,
   ProjectMemoryOperations,
@@ -7,6 +8,7 @@ import type {
   ProjectReader,
   StoredChatModelSelection,
 } from '@/core/types';
+import type { Profiles } from '@/core/types/Profile';
 import type { ChatSessionHost } from '@/features/chat/ChatSessionHost';
 import type { ConversationLifecycle } from '@/features/chat/conversation/ConversationLifecycle';
 import type { ChatExecutionPersistence } from '@/features/chat/execution/ChatExecutionCoordinator';
@@ -82,7 +84,7 @@ export interface ChatViewHost extends ChatViewRefreshHost, TabManagerViewHost {
 }
 
 /** Session attachment and lookup; retirement and shutdown stay with the pool's main-owned callers. */
-export type ChatSessionRuntimes = Pick<SessionRuntimePool, 'awaitConversationCreations' | 'awaitNativeHistoryBaseline' | 'acquire' | 'revalidate' | 'ensure' | 'release' | 'get' | 'getAttachment' | 'holdDraft'>;
+export type ChatSessionRuntimes = Pick<SessionRuntimePool, 'awaitConversationCreations' | 'acquire' | 'revalidate' | 'ensure' | 'release' | 'get' | 'getAttachment' | 'holdDraft'>;
 
 /** Live project records, their mutations and memory; membership is written through `ConversationLifecycle`. */
 export type ChatProjects = ProjectReader & ProjectMutations & ProjectMemoryOperations;
@@ -103,10 +105,14 @@ export interface ChatFeatureHost extends FeatureHost, ChatSessionHost {
   getWorkspaceConversationIds(): ReadonlySet<string>;
   /** Use the recovered model for admission without retaining a binding on validation failure. */
   withRecoveredModel<T>(id: string, accept: (summary: ConversationSummary | null) => Promise<T>): Promise<T>;
+  /** The known sessions that match, for frequent reads: unlike the list, only matches are copied. */
+  findConversations(matches: (conversation: ConversationMatchFields) => boolean): ConversationMeta[];
   /** Joins the startup scan for a one-shot list, returning known rows on a read failure. */
   loadConversationList(): Promise<ConversationMeta[]>;
 
   readonly executionPersistence: ChatExecutionPersistence;
+  readonly profiles: Profiles;
+  openProfilesSettings(): void;
   /** Resolve a conversation's raw `projectId` through `projects.get`; null means no project. */
   readonly projects: ChatProjects;
 

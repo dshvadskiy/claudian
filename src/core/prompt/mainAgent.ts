@@ -3,9 +3,10 @@ import { getWidgetInstructions } from '@/core/prompt/widgetGuide';
 export interface SystemPromptSettings {
   mediaFolder?: string;
   customPrompt?: string;
+  profilePrompt?: string;
   vaultPath?: string;
   userName?: string;
-  /** Per-session section appended verbatim after Custom Instructions (for example, a project paragraph). */
+  /** Per-session section appended verbatim after the profile (for example, a project paragraph). */
   sessionInstructions?: string;
   /** Tells the agent it can answer with `claudian-widget` fences and where their guide is. */
   widgets?: boolean;
@@ -45,8 +46,13 @@ Paths in Claudian XML context attributes are XML-escaped. Decode them exactly on
 - \`<editor_cursor path="path/to/note.md" line="8">\`: Text around the editor cursor.
 - \`<browser_selection source="browser:https://example.com" title="Example" url="https://example.com">\`: Selected browser-view text.
 - \`<canvas_selection path="boards/project.canvas">\`: Selected Canvas node IDs.
+- \`<context_profile name="…" description="…" />\` identifies a chat profile the user mentioned. Pass its name as \`profile\` to \`claudian_create_session\` when asked to use it.
 - \`<context_session title="Review" id="conv-…" provider="codex" updated="…" />\`: A Claudian chat session the user mentioned. Read it with \`claudian_read_session\` using its id when the request needs its content.
-- \`[[vault-relative-path|display-name]]\`: A Vault file reference. The text before \`|\` is the file path relative to the Vault root; the text after \`|\` is only a display label. Use the path, not the label, to identify the file.`;
+- \`[[vault-relative-path|display-name]]\`: A Vault file reference. The text before \`|\` is the file path relative to the Vault root; the text after \`|\` is only a display label. Use the path, not the label, to identify the file.
+
+### The open note
+
+When the user says "this note" or "the current note", always run \`obsidian vault="Vault Name" file\` first to get the note open in Obsidian. Do not assume it is the Linked content.`;
 }
 
 function getPathConventions(): string {
@@ -107,6 +113,7 @@ export function buildSystemPrompt(settings: SystemPromptSettings = {}): string {
     getVaultMediaContext(settings.mediaFolder || ''),
     settings.widgets ? getWidgetInstructions(settings.vaultPath) : '',
     getCustomInstructions(settings.customPrompt),
+    settings.profilePrompt?.trim() ? `## Profile\n\n${settings.profilePrompt.trim()}` : '',
     settings.sessionInstructions?.trim() ? settings.sessionInstructions : '',
   ].filter(Boolean).join('\n\n');
 }

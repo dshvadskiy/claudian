@@ -6,6 +6,7 @@ import {
   assertLinkedContentPath,
   normalizeLinkedContentPath,
 } from '../../core/path/LinkedContentPath';
+import { conversationSelections, getChatSettingsSnapshot } from '../../core/providers/ChatSettings';
 import { normalizeProviderModelSelection } from '../../core/providers/conversationModel';
 import { createProviderHistoryPathContext } from '../../core/providers/historyPathContext';
 import type {
@@ -21,6 +22,7 @@ import {
   type ChatMessage,
   type Conversation,
   type ConversationCreateInput,
+  type ConversationMatchFields,
   type ConversationMeta,
   type ConversationMetadataSnapshot,
   type ConversationMutablePatch,
@@ -88,6 +90,7 @@ const IMMUTABLE_CONVERSATION_PATCH_FIELDS = [
   'createdAt',
   'linkedContentPath',
   'projectId',
+  'profileId',
   'origin',
   'isPinned',
   'isArchived',
@@ -225,11 +228,15 @@ export class ConversationRepository {
       lastActivityAt: meta.lastActivityAt,
       sessionId: meta.sessionId !== undefined ? meta.sessionId : meta.id,
       selectedModel: meta.selectedModel,
+      selectedReasoning: meta.selectedReasoning,
+      selectedPermissionMode: meta.selectedPermissionMode,
+      selectedServiceTier: meta.selectedServiceTier,
       providerState: meta.providerState,
       modelRecoverySource: meta.modelRecoverySource,
       messages: [],
       linkedContentPath: meta.linkedContentPath,
       projectId: meta.projectId,
+      profileId: meta.profileId,
       ...(meta.origin ? { origin: meta.origin } : {}),
       isPinned: meta.isPinned,
       isArchived: meta.isArchived,
@@ -447,10 +454,12 @@ export class ConversationRepository {
       lastActivityAt: Date.now(),
       sessionId: null,
       selectedModel,
+      ...conversationSelections(getChatSettingsSnapshot(settings, providerId, selectedModel, options)),
       messages: [],
       linkedContentPath: options?.linkedContentPath === undefined
         ? undefined
         : assertLinkedContentPath(options.linkedContentPath),
+      ...(options?.profileId ? { profileId: options.profileId } : {}),
       ...(options?.projectId !== undefined && this.#isLiveProject(options.projectId)
         ? { projectId: options.projectId }
         : {}),
@@ -621,6 +630,12 @@ export class ConversationRepository {
     let listed: ConversationMeta | null = null;
     await this.#mutateMetadata(id, (current) => {
       listed = this.#toMeta(current);
+      if (safeUpdates.selectedModel && safeUpdates.selectedModel !== current.selectedModel
+        && safeUpdates.selectedReasoning === undefined) {
+        safeUpdates.selectedReasoning = getChatSettingsSnapshot(
+          this.deps.getSettings(), current.providerId, safeUpdates.selectedModel,
+        ).reasoning ?? undefined;
+      }
       return safeUpdates;
     }, transcript);
     return listed !== null && !equalPlainData(listed, this.#toMeta(conversation));
@@ -1053,8 +1068,13 @@ export class ConversationRepository {
     const record = this.#getRecord(id);
     return record ? {
       id: record.id, providerId: record.providerId, title: record.title,
-      selectedModel: record.selectedModel, isPinned: record.isPinned,
+      selectedModel: record.selectedModel,
+      selectedReasoning: record.selectedReasoning,
+      selectedPermissionMode: record.selectedPermissionMode,
+      selectedServiceTier: record.selectedServiceTier,
+      isPinned: record.isPinned,
       ...(record.isArchived ? { isArchived: true } : {}),
+      ...(record.profileId ? { profileId: record.profileId } : {}),
       ...(record.projectId ? { projectId: record.projectId } : {}),
       ...(record.usage ? { usage: { model: record.usage.model } } : {}),
     } : null;
@@ -1107,6 +1127,11 @@ export class ConversationRepository {
     return this.conversations.map(conversation => this.#toMeta(conversation));
   }
 
+  /** The listed conversations that match, copying only those. */
+  find(matches: (conversation: ConversationMatchFields) => boolean): ConversationMeta[] {
+    return this.conversations.filter(matches).map(conversation => this.#toMeta(conversation));
+  }
+
   #toMeta(conversation: Conversation): ConversationMeta {
     return {
       id: conversation.id,
@@ -1117,6 +1142,7 @@ export class ConversationRepository {
       lastActivityAt: conversation.lastActivityAt,
       linkedContentPath: conversation.linkedContentPath,
       projectId: conversation.projectId,
+      profileId: conversation.profileId,
       ...(conversation.origin ? { origin: { ...conversation.origin } } : {}),
       isPinned: conversation.isPinned,
       isArchived: conversation.isArchived,
@@ -1369,6 +1395,9 @@ export class ConversationRepository {
       lastActivityAt: conversation.lastActivityAt,
       sessionId: conversation.sessionId,
       selectedModel: conversation.selectedModel,
+      selectedReasoning: conversation.selectedReasoning,
+      selectedPermissionMode: conversation.selectedPermissionMode,
+      selectedServiceTier: conversation.selectedServiceTier,
       providerState:
         providerState && Object.keys(providerState).length > 0
           ? providerState
@@ -1376,6 +1405,7 @@ export class ConversationRepository {
       ...(modelRecoverySource ? { modelRecoverySource } : {}),
       linkedContentPath,
       projectId: conversation.projectId,
+      profileId: conversation.profileId,
       ...(conversation.origin ? { origin: { ...conversation.origin } } : {}),
       isPinned: conversation.isPinned,
       isArchived: conversation.isArchived,

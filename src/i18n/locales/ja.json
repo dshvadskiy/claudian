@@ -133,12 +133,21 @@
       "generating": "ビジュアルを生成中…",
       "frameTitle": "インタラクティブウィジェット",
       "showSource": "ウィジェットのソースを表示",
+      "reset": "ウィジェットをリセット",
+      "expand": "ウィジェットを拡大",
+      "collapse": "ウィジェットを縮小",
+      "noVisibleData": "表示されているグラフデータはありません",
       "scriptError": "ウィジェットのスクリプトエラー: {message}"
     },
     "backgroundTasks": {
       "title": "バックグラウンドタスク",
       "running": "{count} 件実行中",
       "agents": "エージェント ({count})",
+      "waiting": "入力が必要 ({count})",
+      "needsInput": "入力が必要",
+      "unread": "未読",
+      "idle": "待機中",
+      "parent": "親",
       "clearFinished": "完了済みを消去",
       "collapse": "折りたたむ",
       "open": "{description} を開く",
@@ -177,6 +186,7 @@
       "regionLabel": "Claudian チャット",
       "showHistory": "会話を表示",
       "move": "チャットパネルを移動",
+      "resizeHeight": "チャットパネルの高さを変更",
       "working": "処理中…",
       "thinking": "思考中…",
       "interrupted": "中断されました",
@@ -281,10 +291,11 @@
       "updatePinnedFailed": "ピン留めされたリンク済みコンテンツを更新できませんでした"
     },
     "selectedContext": {
-      "line": "{count} 行を選択",
-      "lines": "{count} 行を選択",
-      "node": "{count} 個のノードを選択",
-      "nodes": "{count} 個のノードを選択"
+      "line": "{count} 行",
+      "lines": "{count} 行",
+      "node": "{count} ノード",
+      "nodes": "{count} ノード",
+      "open": "クリックして開く"
     },
     "questions": {
       "expiresIn": "あと{seconds}秒で期限切れ",
@@ -345,6 +356,8 @@
       "enteringPlan": "プランモードに移行中",
       "planComplete": "プラン完了",
       "messageAgent": "Agent にメッセージを送信",
+      "listProfiles": "プロファイル一覧を表示",
+      "createSession": "セッションを作成",
       "listDestinations": "送信先を一覧表示",
       "messageSession": "セッションにメッセージを送信",
       "stopSession": "セッションを停止",
@@ -634,7 +647,6 @@
       "unsupportedType": "未対応の画像形式です。",
       "attachFailed": "画像の添付に失敗しました。",
       "label": "画像",
-      "numbered": "画像 {number}",
       "attachment": "添付画像：{name} · {size}",
       "fileNotFound": "{message}（ファイルが見つかりません）",
       "permissionDenied": "{message}（アクセスが拒否されました）",
@@ -661,6 +673,7 @@
     },
     "sessionMessage": {
       "undelivered": "{senders} からのメッセージを配信できませんでした。",
+      "undeliveredPlugin": "別のプラグインからのメッセージを配信できませんでした。",
       "fromLabel": "送信元セッション："
     },
     "lifecycleFeedback": {
@@ -678,6 +691,9 @@
     },
     "sessionTools": {
       "noSessions": "セッションはありません",
+      "profile": "プロファイル",
+      "noProfiles": "プロファイルなし",
+      "archived": "アーカイブ済み",
       "thisSession": "このセッション",
       "truncated": "表示されていないセッションがあります",
       "recipient": "宛先",
@@ -687,6 +703,8 @@
       "openSession": "セッション {sessionId} を開く",
       "openProviderSession": "{provider} のセッション {sessionId} を開く",
       "sessionMissing": "そのセッションはもう存在しません。",
+      "profileMention": "プロファイル：{name}",
+      "profileMissing": "プロファイル「{name}」は存在しません。",
       "mentionFailed": "セッション「{title}」をメンションできませんでした: {reason}",
       "openFailed": "セッションを開けませんでした：{message}",
       "openUnavailable": "ここからはセッションを開けません。",
@@ -739,12 +757,20 @@
       "showNumber": "番号を表示",
       "showName": "名前を表示",
       "showTitle": "タイトルを表示",
-      "moveLeft": "左へ移動",
-      "moveRight": "右へ移動",
       "closeTab": "タブを閉じる",
+      "newGroup": "新しいグループ",
+      "defaultGroupName": "グループ",
+      "moveToGroup": "「{name}」へ移動",
+      "moveToAnyGroup": "移動先",
+      "leaveGroup": "グループから外す",
+      "renameGroup": "グループ名を変更…",
+      "groupName": "グループ名",
+      "groupTabs": "{name}、{count} 個のタブ",
+      "groupTabsPlural": "{name}、{count} 個のタブ",
+      "ungroup": "グループを解除",
+      "closeGroup": "グループのタブを閉じる",
       "undoClose": "元に戻す",
       "undoCloseName": "{title} を閉じたのを元に戻す",
-      "active": "アクティブ",
       "needsInput": "入力が必要",
       "working": "作業中",
       "errorReview": "エラーで停止（要確認）",
@@ -889,9 +915,34 @@
     "followUpPlaceholder": "変更を依頼するか、Enter で承認"
   },
   "settings": {
+    "profiles": {
+      "label": "プロファイル",
+      "help": "チャット設定を再利用できます。新しいチャットのモデル選択画面でプロファイルを選びます。",
+      "add": "プロファイルを追加",
+      "edit": "{name}を編集",
+      "duplicate": "{name}を複製",
+      "reorder": "{name} を並べ替え。ドラッグするか矢印キーを使用します",
+      "delete": "{name}を削除",
+      "confirm": "「{name}」を削除しますか？関連するチャットではこのプロファイルのプロンプトが使われなくなります。",
+      "title": "プロファイルを編集",
+      "name": "名前",
+      "description": "説明",
+      "effort": "推論の強度",
+      "prompt": "プロンプト",
+      "hint": "カスタム指示の後に追加されます。上記の設定のみを切り替える場合は空欄にします。",
+      "required": "プロファイル名を入力してください。",
+      "duplicateName": "同じ名前のプロファイルがすでにあります。",
+      "failure": "プロファイルを更新できませんでした。",
+      "disabled": "プロバイダーが無効です",
+      "back": "戻る",
+      "saveCurrent": "現在の設定をプロファイルとして保存",
+      "manage": "プロファイルを管理",
+      "none": "プロファイルのプロンプトのみを無効にします"
+    },
     "tabs": {
       "general": "一般",
       "providers": "プロバイダー",
+      "profiles": "プロファイル",
       "skills": "スキル"
     },
     "saveFailed": "設定を保存できませんでした。",
@@ -932,6 +983,10 @@
     "chatFontScale": {
       "name": "チャットのフォントサイズ",
       "desc": "ノートのフォントサイズに対するチャットテキストの倍率です。100% でノートと同じサイズになります。"
+    },
+    "colorBlindFriendlyColors": {
+      "name": "色覚に配慮した配色",
+      "desc": "処理が完了したタブと完了済みのタスクはシアン、その他の成功表示と追加箇所は青、警告と入力待ちは黄で表示します。エラーと削除箇所は赤のままです。"
     },
     "autoTitle": {
       "name": "会話タイトルを自動生成",
@@ -1025,8 +1080,8 @@
       "desc": "Obsidian の起動時や Claudian を開き直したときに、シングルペインモードではすべてのタブを、デュアルペインモードでは最後にアクティブだったタブのみを復元します。"
     },
     "allowPluginAPIActions": {
-      "name": "他のプラグインがプラグイン API を通じて操作することを許可",
-      "desc": "有効な他のプラグインが Claudian のプラグイン API を通じて、あなた自身の入力として届くプロンプトを送信し、実行中のターンを停止し、承認や質問に回答し、下書きを事前入力し、セッションを作成したり開いたりすることを許可します。オフの間もセッションと返信の読み取りは利用できます。"
+      "name": "他のプラグインによるプラグイン API の使用を許可",
+      "desc": "有効な他のプラグインが Claudian のプラグイン API を通じて、セッションとプロファイルを読み取り、届く返信をリアルタイムで追い、あなた自身の入力として届くプロンプトを送信し、実行中のターンを停止し、承認や質問に回答し、下書きを事前入力し、セッションを作成したり開いたりすることを許可します。オフの間、他のプラグインは API を使用できません。"
     },
     "sessionAutoArchiveAfter": {
       "name": "非アクティブなセッションを自動アーカイブ",

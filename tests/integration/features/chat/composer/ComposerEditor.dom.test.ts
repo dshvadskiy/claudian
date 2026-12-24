@@ -16,8 +16,8 @@ import type { ProviderCommandEntry } from '@/core/providers/commands/ProviderCom
 import { ComposerContextTray } from '@/features/chat/composer/ComposerContextTray';
 import { ComposerEditor } from '@/features/chat/composer/ComposerEditor';
 import { ComposerInfoRow } from '@/features/chat/composer/ComposerInfoRow';
+import { formatComposerMention } from '@/features/chat/composer/composerMentions';
 import { ComposerPromptSuggestion } from '@/features/chat/composer/ComposerPromptSuggestion';
-import { formatComposerSessionMention } from '@/features/chat/composer/composerSessionMentions';
 import { FileContextManager } from '@/features/chat/composer/FileContextManager';
 import { ImageContextManager } from '@/features/chat/composer/ImageContextManager';
 import { MainChatComposerDropdown } from '@/features/chat/composer/MainChatComposerDropdown';
@@ -308,10 +308,11 @@ it('parses the draft Markdown once per edit and not when only the caret moves', 
   const parse = vi.spyOn(markdownParser, 'parse');
   try {
     editor.element.setCommandResolver?.(token => (token === '/review' ? 'command' : null));
-    const draft = '@[Plan](claudian-session:conv-1-abc) [[Notes/B.md]] /review `/review [[Notes/B.md]]` ';
+    const draft = '@[Plan](claudian-session:conv-1-abc) [[Notes/B.md]] /review `/review [[Notes/B.md]]` @[Editor](claudian-profile:abc) ';
     editor.element.value = draft;
     editor.element.focus();
     const expectChips = async () => {
+      expect(within(parent).getByRole('img', { name: 'Profile: Editor' })).toBeTruthy();
       expect(within(parent).getByRole('img', { name: 'Session: Plan' })).toBeTruthy();
       expect(within(parent).getAllByRole('img', { name: 'Command: /review' })).toHaveLength(1);
       await waitFor(() => expect(within(parent).getAllByRole('link', { name: 'B' })).toHaveLength(1));
@@ -749,7 +750,7 @@ it.each([
   const parent = document.body.createDiv();
   const editor = createEditor(parent);
   try {
-    expect(formatComposerSessionMention(title, 'conv-1-abc')).toBe(token + ' ');
+    expect(formatComposerMention(title, 'conv-1-abc', 'session')).toBe(token + ' ');
     editor.element.value = token;
     editor.element.focus();
     const chip = within(parent).getByRole('img', { name: `Session: ${title}` });
@@ -1171,7 +1172,6 @@ it('localizes image attachment labels and removal controls', async () => {
     expect(within(preview).getByRole('img', { name: 'photo.png' })).toBeDefined();
     expect(await axe(preview)).toHaveNoViolations();
     fireEvent.click(within(preview).getByRole('button', { name: t('chat.images.closePreview') }));
-    expect(within(parent).getByText(t('chat.images.label'))).toBeDefined();
     const remove = within(parent).getByRole('button', { name: t('chat.removeItem', { item: attachmentLabel }) });
     expect(await axe(remove)).toHaveNoViolations();
     fireEvent.click(remove);

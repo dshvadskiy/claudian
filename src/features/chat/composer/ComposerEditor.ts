@@ -4,7 +4,7 @@ import { Decoration, type DecorationSet, EditorView, keymap, placeholder, Widget
 import { type App, type Component, MarkdownRenderer, setIcon } from 'obsidian';
 
 import type { ProviderCommandKind } from '@/core/providers/commands/ProviderCommandEntry';
-import { type ComposerSessionMention, findComposerSessionMentions } from '@/features/chat/composer/composerSessionMentions';
+import { type ComposerMention, findComposerMentions } from '@/features/chat/composer/composerMentions';
 import { findComposerWikilinks } from '@/features/chat/composer/composerWikilinks';
 import { t } from '@/i18n/i18n';
 import { MarkdownRenderScope } from '@/shared/components/MarkdownRenderScope';
@@ -68,14 +68,17 @@ function createChip(view: EditorView, cls: string, label: string, icon: string |
   return el;
 }
 
-class SessionMentionWidget extends WidgetType {
-  constructor(private readonly title: string) { super(); }
+class MentionWidget extends WidgetType {
+  constructor(private readonly title: string, private readonly target: ComposerMention['target']) { super(); }
 
-  eq(other: SessionMentionWidget): boolean {
-    return this.title === other.title;
+  eq(other: MentionWidget): boolean {
+    return this.title === other.title && this.target === other.target;
   }
 
   toDOM(view: EditorView): HTMLElement {
+    if (this.target === 'profile') {
+      return createChip(view, 'claudian-composer-profile', t('chat.sessionTools.profileMention', { name: this.title }), 'user-round', this.title);
+    }
     return createChip(view, 'claudian-composer-session', `Session: ${this.title}`, 'message-circle-more', this.title);
   }
 }
@@ -104,7 +107,7 @@ interface ComposerCommandToken {
   kind: ProviderCommandKind;
 }
 
-type ComposerToken = ComposerSessionMention | ReturnType<typeof findComposerWikilinks>[number] | ComposerCommandToken;
+type ComposerToken = ComposerMention | ReturnType<typeof findComposerWikilinks>[number] | ComposerCommandToken;
 
 /** Scans that depend only on the document text, so selection-only and refresh transactions reuse them. */
 interface DocumentTokens {
@@ -113,7 +116,7 @@ interface DocumentTokens {
   readonly text: string;
   /** Shares one Markdown parse among every token kind of this text. */
   readonly filter: MarkdownTextTokenFilter;
-  /** Session mentions, then wikilinks: the resolver-independent tokens, in precedence order. */
+  /** Mentions, then wikilinks: the resolver-independent tokens, in precedence order. */
   readonly textTokens: readonly ComposerToken[];
   readonly commandCandidates: ReadonlyArray<{ index: number; fullMatch: string }>;
 }
@@ -123,7 +126,7 @@ function scanDocument(doc: Text): DocumentTokens {
   const filter = createMarkdownTextTokenFilter(text);
   return {
     doc, text, filter,
-    textTokens: [...findComposerSessionMentions(text, filter), ...findComposerWikilinks(text, filter)],
+    textTokens: [...findComposerMentions(text, filter), ...findComposerWikilinks(text, filter)],
     commandCandidates: [...text.matchAll(/(?<=^|\s)[^\s\w]\S*(?=\s|$)/g)]
       .map(match => ({ index: match.index, fullMatch: match[0] })),
   };
@@ -161,6 +164,7 @@ export class ComposerEditor {
   private readonly historyConfig = new Compartment();
   private readonly placeholderConfig = new Compartment();
   private placeholderText = t('chat.composer.placeholder');
+  private accessibleName = t('chat.composer.message');
   private ghostText: string | null = null;
   private linkRevision = 0;
   private commandResolver: ComposerCommandResolver | null = null;
@@ -171,7 +175,7 @@ export class ComposerEditor {
   constructor(parent: HTMLElement, private readonly app: App, private readonly component: Component) {
     const host = parent.createDiv({
       cls: 'claudian-input claudian-composer-editor',
-      attr: { role: 'textbox', 'aria-label': t('chat.composer.message'), 'aria-multiline': 'true', tabindex: '0', dir: 'auto' },
+      attr: { role: 'textbox', 'aria-label': this.accessibleName, 'aria-multiline': 'true', tabindex: '0', dir: 'auto' },
     });
     this.element = host as unknown as ComposerInputElement;
     this.removeFileLinkHandler = registerFileLinkHandler(app, host);
@@ -205,9 +209,9 @@ export class ComposerEditor {
         EditorView.lineWrapping,
         this.placeholderConfig.of(placeholder(this.placeholderText)),
         // CodeMirror turns off native spellcheck and autocorrect, which also disables macOS text replacements.
-        EditorView.contentAttributes.of({
-          'aria-label': t('chat.composer.message'), 'aria-multiline': 'true', role: 'textbox', spellcheck: 'true', autocorrect: 'on',
-        }),
+        EditorView.contentAttributes.of(() => ({
+          'aria-label': this.accessibleName, 'aria-multiline': 'true', role: 'textbox', spellcheck: 'true', autocorrect: 'on',
+        })),
         EditorView.contentAttributes.of(view => {
           const description = this.ghostDescription(view.state.doc.length);
           return description ? { 'aria-description': description } : null;
@@ -258,6 +262,12 @@ export class ComposerEditor {
       if (this.ghostText === text) return;
       this.ghostText = text;
       this.refreshPlaceholder();
+    };
+    this.element.setAccessibleName = name => {
+      this.accessibleName = name ?? t('chat.composer.message');
+      this.element.setAttribute('aria-label', this.accessibleName);
+      // The mounted textbox reads its attributes again on each update.
+      this.apply(this.state.update({}));
     };
     this.element.replaceText = (from, to, text) => {
       const change = this.state.changes({ from, to, insert: text });
@@ -331,8 +341,8 @@ export class ComposerEditor {
 
   /** CodeMirror hides the placeholder from assistive tech; the content `aria-description` announces it. */
   private createGhostContent(text: string): HTMLElement {
-    const content = createSpan();
-    content.createSpan({ text });
+    const content = createSpan({ cls: 'claudian-prompt-suggestion' });
+    content.createSpan({ cls: 'claudian-prompt-suggestion-text', text });
     content.append(' ');
     content.createSpan({ cls: 'claudian-prompt-suggestion-hint', text: `(${t('chat.promptSuggestionHint')})` });
     return content;
@@ -394,8 +404,8 @@ export class ComposerEditor {
         (range.from > link.index && range.from < end) || (range.to > link.index && range.to < end));
     });
     return Decoration.set(links.map(link => Decoration.replace({
-      widget: 'conversationId' in link
-        ? new SessionMentionWidget(link.title)
+      widget: 'target' in link
+        ? new MentionWidget(link.title, link.target)
         : 'kind' in link
           ? new CommandWidget(link.fullMatch, link.kind)
           : new WikilinkWidget(link.fullMatch, this.app, this.component, this.linkRevision),

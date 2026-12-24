@@ -133,12 +133,21 @@
       "generating": "Generating visual…",
       "frameTitle": "Interactive widget",
       "showSource": "Show widget source",
+      "reset": "Reset widget",
+      "expand": "Expand widget",
+      "collapse": "Collapse widget",
+      "noVisibleData": "No chart data visible",
       "scriptError": "Widget script error: {message}"
     },
     "backgroundTasks": {
       "title": "Background tasks",
       "running": "{count} Running",
       "agents": "Agents ({count})",
+      "waiting": "Needs input ({count})",
+      "needsInput": "Needs input",
+      "unread": "Unread",
+      "idle": "Idle",
+      "parent": "Parent",
       "clearFinished": "Clear finished",
       "collapse": "Collapse",
       "open": "Open {description}",
@@ -177,6 +186,7 @@
       "regionLabel": "Claudian chat",
       "showHistory": "Show conversation",
       "move": "Move chat panel",
+      "resizeHeight": "Resize chat panel height",
       "working": "Working…",
       "thinking": "Thinking…",
       "interrupted": "Interrupted",
@@ -281,10 +291,11 @@
       "updatePinnedFailed": "Failed to update pinned Linked content"
     },
     "selectedContext": {
-      "line": "{count} line selected",
-      "lines": "{count} lines selected",
-      "node": "{count} node selected",
-      "nodes": "{count} nodes selected"
+      "line": "{count} line",
+      "lines": "{count} lines",
+      "node": "{count} node",
+      "nodes": "{count} nodes",
+      "open": "Click to open"
     },
     "questions": {
       "expiresIn": "Expires in {seconds}s",
@@ -345,6 +356,8 @@
       "enteringPlan": "Entering plan mode",
       "planComplete": "Plan complete",
       "messageAgent": "Message agent",
+      "listProfiles": "List profiles",
+      "createSession": "Create session",
       "listDestinations": "List destinations",
       "messageSession": "Message session",
       "stopSession": "Stop session",
@@ -634,7 +647,6 @@
       "unsupportedType": "Unsupported image type.",
       "attachFailed": "Failed to attach image.",
       "label": "Image",
-      "numbered": "Image {number}",
       "attachment": "Image attachment: {name} · {size}",
       "fileNotFound": "{message} (File not found)",
       "permissionDenied": "{message} (Permission denied)",
@@ -661,6 +673,7 @@
     },
     "sessionMessage": {
       "undelivered": "Messages from {senders} could not be delivered.",
+      "undeliveredPlugin": "A message from another plugin could not be delivered.",
       "fromLabel": "From session:"
     },
     "lifecycleFeedback": {
@@ -678,6 +691,9 @@
     },
     "sessionTools": {
       "noSessions": "No sessions",
+      "profile": "Profile",
+      "noProfiles": "No profiles",
+      "archived": "Archived",
       "thisSession": "This session",
       "truncated": "More sessions not shown",
       "recipient": "Recipient",
@@ -687,6 +703,8 @@
       "openSession": "Open session {sessionId}",
       "openProviderSession": "Open {provider} session {sessionId}",
       "sessionMissing": "That session no longer exists.",
+      "profileMention": "Profile: {name}",
+      "profileMissing": "Profile \"{name}\" no longer exists.",
       "mentionFailed": "Could not mention session \"{title}\": {reason}",
       "openFailed": "Failed to open session: {message}",
       "openUnavailable": "Sessions cannot be opened from here.",
@@ -739,12 +757,20 @@
       "showNumber": "Show number",
       "showName": "Show name",
       "showTitle": "Show title",
-      "moveLeft": "Move left",
-      "moveRight": "Move right",
       "closeTab": "Close tab",
+      "newGroup": "New group",
+      "defaultGroupName": "Group",
+      "moveToGroup": "Move to “{name}”",
+      "moveToAnyGroup": "Move to",
+      "leaveGroup": "Remove from group",
+      "renameGroup": "Rename group…",
+      "groupName": "Group name",
+      "groupTabs": "{name}, {count} tab",
+      "groupTabsPlural": "{name}, {count} tabs",
+      "ungroup": "Ungroup",
+      "closeGroup": "Close tabs in group",
       "undoClose": "Undo",
       "undoCloseName": "Undo closing {title}",
-      "active": "active",
       "needsInput": "needs your input",
       "working": "working",
       "errorReview": "stopped with an error, ready to review",
@@ -889,9 +915,34 @@
     "followUpPlaceholder": "Ask for changes, or press Enter to accept"
   },
   "settings": {
+    "profiles": {
+      "label": "Profile",
+      "help": "Reusable chat setups. Choose a profile from the model picker in a new chat.",
+      "add": "Add profile",
+      "edit": "Edit {name}",
+      "duplicate": "Duplicate {name}",
+      "reorder": "Reorder {name}; drag or use the arrow keys",
+      "delete": "Delete {name}",
+      "confirm": "Delete “{name}”? Its chats will stop using the profile prompt.",
+      "title": "Edit profile",
+      "name": "Name",
+      "description": "Description",
+      "effort": "Effort",
+      "prompt": "Prompt",
+      "hint": "Added after your Custom Instructions. Leave empty to switch only the settings above.",
+      "required": "Enter a profile name.",
+      "duplicateName": "A profile with this name already exists.",
+      "failure": "Could not update the profile.",
+      "disabled": "Provider disabled",
+      "back": "Back",
+      "saveCurrent": "Save current setup as a profile",
+      "manage": "Manage profiles",
+      "none": "Turns off the profile prompt only"
+    },
     "tabs": {
       "general": "General",
       "providers": "Providers",
+      "profiles": "Profiles",
       "skills": "Skills"
     },
     "saveFailed": "Could not save settings.",
@@ -932,6 +983,10 @@
     "chatFontScale": {
       "name": "Chat font size",
       "desc": "Scale chat text relative to the note font size. 100% matches notes."
+    },
+    "colorBlindFriendlyColors": {
+      "name": "Color-blind friendly colors",
+      "desc": "Use cyan for finished tabs and completed to-dos, blue for other successes and additions, and yellow for warnings and input requests. Errors and removals stay red."
     },
     "autoTitle": {
       "name": "Auto-generate conversation titles",
@@ -1025,8 +1080,8 @@
       "desc": "When Obsidian starts or you reopen Claudian, restore all tabs in single-pane mode or the last active tab in dual-pane mode."
     },
     "allowPluginAPIActions": {
-      "name": "Allow other plugins to act through the plugin API",
-      "desc": "Lets other enabled plugins send prompts that arrive as your own, stop running turns, answer approvals and questions, prefill drafts, and create or open sessions through Claudian's plugin API. Reading sessions and replies stays available while this is off."
+      "name": "Allow other plugins to use the plugin API",
+      "desc": "Lets other enabled plugins read your sessions and profiles, follow replies as they arrive, send prompts that arrive as your own, stop running turns, answer approvals and questions, prefill drafts, and create or open sessions through Claudian's plugin API. While this is off, other plugins cannot use the API."
     },
     "sessionAutoArchiveAfter": {
       "name": "Auto-archive inactive sessions",

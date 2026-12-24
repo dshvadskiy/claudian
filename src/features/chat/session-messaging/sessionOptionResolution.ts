@@ -1,19 +1,23 @@
 import { assertLinkedContentPath } from '@/core/path/LinkedContentPath';
+import { getChatSettingsSnapshot } from '@/core/providers/ChatSettings';
 import {
   findProviderModelOption,
   resolveConversationModel,
   resolveNewConversationModel,
 } from '@/core/providers/conversationModel';
+import { resolveProfile } from '@/core/providers/ProfileResolution';
 import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import type { ProviderId } from '@/core/providers/types';
-import type {
-  SessionToolProjectDestination,
-  SessionToolProviderDestination,
-  SessionToolReasoningDestination,
+import {
+  sessionChoiceError,
+  type SessionToolProfile,
+  type SessionToolProjectDestination,
+  type SessionToolProviderDestination,
+  type SessionToolReasoningDestination,
 } from '@/core/session-tools/sessionToolSpecs';
 import type { ConversationSummary, StoredChatModelSelection } from '@/core/types';
+import type { ProfileSelection } from '@/core/types/Profile';
 import type { ChatFeatureHost } from '@/features/chat/ChatFeatureHost';
-import { getChatSettingsSnapshot } from '@/features/chat/ChatSettings';
 
 export interface SessionChoice {
   readonly providerId: ProviderId;
@@ -23,6 +27,7 @@ export interface SessionChoice {
 }
 
 export interface SessionOptions {
+  readonly profile?: string;
   readonly provider?: string;
   readonly model?: string;
   readonly reasoning?: string;
@@ -35,45 +40,94 @@ export interface OpenDraftOptions extends SessionOptions {
 }
 
 export interface ResolvedDraftOptions extends Pick<OpenDraftOptions, 'text' | 'projectId' | 'linkedContentPath'> {
-  readonly choice?: SessionChoice;
+  readonly choice?: SessionChoice | ProfileSelection;
+}
+
+function resolveSessionProfile(host: ChatFeatureHost, name: string) {
+  const match = host.profiles.lookupByName(name);
+  if (match.status === 'missing') return { unavailable: `Unknown profile "${name}".` };
+  if (match.status === 'ambiguous') {
+    return { unavailable: `Several profiles share the name "${name}". Ask the user to rename one.` };
+  }
+  const { profile } = match;
+  const result = resolveProfile(host.settings, profile);
+  if (result.status === 'unavailable') {
+    return { unavailable: result.reason === 'provider-disabled'
+      ? `Provider "${profile.providerId}" is disabled.`
+      : `Model "${profile.model}" is unavailable.` };
+  }
+  return { profile, setup: result.setup };
+}
+
+export function listSessionProfiles(host: ChatFeatureHost): SessionToolProfile[] {
+  return host.profiles.list().map(profile => {
+    const { setup, unavailable } = resolveSessionProfile(host, profile.name);
+    const { providerId, model, reasoning, permissionMode } = setup ?? profile;
+    return {
+      name: profile.name, description: profile.description, provider: providerId, model, reasoning, permissionMode,
+      ...(unavailable ? { unavailable } : {}),
+    };
+  });
+}
+
+function requireSessionProfile(host: ChatFeatureHost, name: string): ProfileSelection {
+  const match = resolveSessionProfile(host, name);
+  if (!match.setup) {
+    const usable = listSessionProfiles(host).filter(item => !item.unavailable).map(item => item.name);
+    throw new Error(`${match.unavailable} Available: ${formatOptions(usable)}`);
+  }
+  return { ...match.setup, id: match.profile.id };
 }
 
 export function resolveNewSessionOptions(host: ChatFeatureHost, args: SessionOptions) {
   validateSessionOptions(args);
-  return { ...resolveSessionChoice(args, host.settings), ...resolveContext(host, args) };
+  if (args.profile !== undefined) {
+    const { providerId, model, reasoning, permissionMode, id } = requireSessionProfile(host, args.profile);
+    return {
+      providerId, selectedModel: model, selectedReasoning: reasoning ?? undefined, profileId: id,
+      selectedPermissionMode: permissionMode ?? undefined, ...resolveContext(host, args),
+    };
+  }
+  const { providerId, model, reasoning } = resolveSessionChoice(args, host.settings);
+  return { providerId, selectedModel: model, selectedReasoning: reasoning, ...resolveContext(host, args) };
 }
 
 /** Without an explicit selection, use the same defaults as a new blank tab, even with an empty catalog. */
 export function resolveDraftOptions(host: ChatFeatureHost, args: OpenDraftOptions): ResolvedDraftOptions {
   if (args.text !== undefined && typeof args.text !== 'string') throw new Error('"text" must be a string.');
   validateSessionOptions(args);
-  const choice = args.model !== undefined || args.reasoning !== undefined
-    ? resolveSessionChoice(args, host.settings) : undefined;
+  const choice = args.profile !== undefined ? requireSessionProfile(host, args.profile)
+    : args.model !== undefined || args.reasoning !== undefined ? resolveSessionChoice(args, host.settings) : undefined;
   return { choice, projectId: args.projectId, ...resolveContext(host, args), text: args.text };
 }
 
 function validateSessionOptions(args: SessionOptions): void {
-  for (const key of ['provider', 'model', 'reasoning', 'projectId'] as const) {
+  for (const key of ['profile', 'provider', 'model', 'reasoning', 'projectId'] as const) {
     const value = args[key];
     if (value !== undefined && (typeof value !== 'string' || !value.trim())) {
       throw new Error(`"${key}" must be a non-empty string.`);
     }
   }
-  if (args.provider !== undefined && args.model === undefined) throw new Error('"provider" requires "model".');
+  const conflict = sessionChoiceError(args);
+  if (conflict) throw new Error(conflict);
+}
+
+export function assertSessionProject(host: ChatFeatureHost, projectId: string, purpose: 'list' | 'create'): void {
+  const project = host.projects.get(projectId);
+  if (project && (purpose === 'list' || !project.isArchived)) return;
+  const available = purpose === 'list' ? host.projects.list() : liveProjects(host);
+  if (!available.length) throw new Error('No project is available');
+  throw new Error(`Unknown project "${projectId}". Available: ${formatOptions(available.map(item => item.id))}`);
 }
 
 function resolveContext(host: ChatFeatureHost, args: SessionOptions) {
-  const { projectId } = args;
   // Creation drops unavailable projects. Reject an explicit choice before publishing anything.
-  if (projectId !== undefined && host.projects.get(projectId)?.isArchived !== false) {
-    const live = liveProjects(host).map(project => project.id);
-    throw new Error(live.length ? `Unknown project "${projectId}". Available: ${formatOptions(live)}` : 'No project is available');
-  }
+  if (args.projectId !== undefined) assertSessionProject(host, args.projectId, 'create');
   const linkedContentPath = args.linkedContentPath === undefined ? undefined : assertLinkedContentPath(args.linkedContentPath);
   if (linkedContentPath && !host.app.vault.getAbstractFileByPath(linkedContentPath)) {
     throw new Error(`Linked content "${linkedContentPath}" does not exist`);
   }
-  return { linkedContentPath };
+  return linkedContentPath ? { linkedContentPath } : {};
 }
 
 /** The reasoning a new session with this model would carry; null when the model has no reasoning control. */
@@ -85,12 +139,8 @@ function resolveReasoningDestination(
   if (ProviderRegistry.getCapabilities(providerId).reasoningControl === 'none') return null;
   const snapshot = getChatSettingsSnapshot(settings, providerId, model);
   if (snapshot.reasoning === null) return null;
-  const uiConfig = ProviderRegistry.getChatUIConfig(providerId);
-  const options = uiConfig.getReasoningOptions(snapshot.model, snapshot).map(option => option.value);
-  if (!options.length) return null;
-  if (options.includes(snapshot.reasoning)) return { options, default: snapshot.reasoning };
-  const preferred = uiConfig.getDefaultReasoningValue(snapshot.model, snapshot);
-  return { options, default: options.includes(preferred) ? preferred : options[0] };
+  const options = ProviderRegistry.getModelPolicy(providerId).getReasoningOptions(snapshot.model, snapshot);
+  return { options: options.map(option => option.value), default: snapshot.reasoning };
 }
 
 /** A blank tab can retain unavailable selections. A background prompt needs a runnable model. */

@@ -135,7 +135,7 @@ it.each([false, true])('attaches a selection from any text file view with its ex
   expect(appendEditorContext('Explain', context)).toBe(
     'Explain\n\n<editor_selection path="code/A &amp; B.py" lines="4-4">\n<![CDATA[print(value)]]>\n</editor_selection>',
   );
-  const remove = within(active.trayEl).getByRole('button', { name: 'Remove 1 line selected' });
+  const remove = within(active.trayEl).getByRole('button', { name: 'Remove A & B.py 4, 1 line' });
   expect((await axe(remove.parentElement!)).violations).toEqual([]);
   fireEvent.click(remove);
   expect(active.selections.capture()).toEqual({});
@@ -208,7 +208,8 @@ it('ignores selections outside the active file view', () => {
 it('gates the highlight style on only while the chat shows a mock selection highlight', () => {
   // jsdom lacks the CSS Custom Highlight API; stand in for the browser registry it exposes.
   const highlights = installBrowserHighlights();
-  const highlightStyled = () => document.body.classList.contains('claudian-selection-highlight-active');
+  // The stylesheet's ::highlight rule applies only inside this class.
+  const highlightStyled = () => document.querySelector('.claudian-selection-host') !== null;
   try {
     vi.useFakeTimers();
     const view = new SourceViewer(SOURCE);

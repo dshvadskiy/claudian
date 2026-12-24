@@ -129,6 +129,24 @@ it('enters wide again after a release that overlapped the request', async () => 
       }));
     });
 
+it('stays in the narrow layout when the pane widens and narrows again before the first release finishes', async () => {
+  const { manager } = await createManager(await conversationPlugin());
+  const other = (await manager.createTab('conversation-1'))!;
+  const narrow = (await manager.createTab('conversation-2'))!;
+  const slot = manager.viewerSlot;
+  await slot.enter();
+
+  await Promise.all([slot.release(), slot.enter(), slot.release()]);
+
+  expect(manager.getTabIdentities().map(tab => tab.id)).toEqual([other.id, narrow.id]);
+  expect(manager.getActiveTab()).toMatchObject({ id: narrow.id, lifecycleState: 'open' });
+
+  await slot.enter();
+  await Promise.all([slot.release(), slot.enter(), slot.release(), slot.enter()]);
+  expect(manager.getActiveTab()).toMatchObject({ conversationId: 'conversation-2', lifecycleState: 'provisional' });
+  expect(manager.getAllTabs()).toHaveLength(1);
+});
+
 it("seeds a cold wide restore's new session from the saved blank tab selection", async () => {
       const { manager } = await createManager(await conversationPlugin(), {}, {}, { showsPreviews: () => true });
 
@@ -164,7 +182,7 @@ it('publishes a wide project draft already seeded, so a first input cannot outru
         onActiveTabChanged: () => {
           const tab = manager.getActiveTab();
           if (tab && !tab.conversationId) {
-            seedsWhenActivated.push((tab.controllers.conversationController).project.projectId);
+            seedsWhenActivated.push((tab.controllers.conversationController).context.projectId);
           }
         },
       });
@@ -179,7 +197,7 @@ it('publishes a wide project draft already seeded, so a first input cannot outru
 it('starts a project-seeded draft in the compact active tab, as New does there', async () => {
       const { manager } = await createManager(await conversationPlugin());
       const bound = await manager.createTab('conversation-1');
-      const draftProject = () => (manager.getActiveTab()!.controllers.conversationController).project.projectId;
+      const draftProject = () => (manager.getActiveTab()!.controllers.conversationController).context.projectId;
 
       await manager.createNewConversation({ projectId: 'project-1' });
       const tab = manager.getActiveTab()!;
@@ -193,7 +211,7 @@ it('publishes a compact project draft already seeded, so a first input cannot ou
         onActiveTabChanged: () => {
           const tab = manager.getActiveTab();
           if (tab && !tab.conversationId) {
-            seedsWhenActivated.push((tab.controllers.conversationController).project.projectId);
+            seedsWhenActivated.push((tab.controllers.conversationController).context.projectId);
           }
         },
       });
@@ -208,7 +226,7 @@ it('returns to a blank draft only for the same project, and the seed follows its
       await manager.createTab(null);
       await manager.viewerSlot.enter();
       const blankSession = manager.getActiveTab()!.session.runtime;
-      const draftProject = () => (manager.getActiveTab()!.controllers.conversationController).project.projectId;
+      const draftProject = () => (manager.getActiveTab()!.controllers.conversationController).context.projectId;
 
       await manager.viewerSlot.startDraft({ projectId: 'project-1' });
       const session = manager.getActiveTab()!.session.runtime;
@@ -513,8 +531,8 @@ it('seeds the draft its request created even when another tab becomes active bef
   const switching = manager.switchToTab(other.id);
   await Promise.all([starting, switching]);
   const draft = manager.getTab(bound.id)!;
-  expect([draft.conversationId, draft.controllers.conversationController.project.projectId]).toEqual([null, 'project-1']);
-  expect(manager.getActiveTab()?.controllers.conversationController.project.projectId).toBeUndefined();
+  expect([draft.conversationId, draft.controllers.conversationController.context.projectId]).toEqual([null, 'project-1']);
+  expect(manager.getActiveTab()?.controllers.conversationController.context.projectId).toBeUndefined();
 });
 
 it('reattaches a remembered project draft without reseeding its frozen first-turn choice', async () => {
@@ -523,12 +541,12 @@ it('reattaches a remembered project draft without reseeding its frozen first-tur
   await manager.viewerSlot.enter();
   await manager.viewerSlot.startDraft({ projectId: 'project-1' });
   const session = manager.getActiveTab()!.session.runtime;
-  expect(session.model.conversationController.freezeDraftProject()).toBe('project-1');
+  expect(session.model.conversationController.freezeDraftContext()).toEqual({ projectId: 'project-1' });
   await manager.viewerSlot.show('conversation-1');
   await manager.viewerSlot.startDraft({ projectId: 'project-1' });
   expect(manager.getActiveTab()!.session.runtime).toBe(session);
-  expect(session.model.conversationController.project).toMatchObject({ projectId: 'project-1', changeable: false });
-  session.model.conversationController.releaseDraftProject();
+  expect(session.model.conversationController.context).toMatchObject({ projectId: 'project-1', changeable: false });
+  session.model.conversationController.releaseDraftContext();
 });
 
 it('leaves a usable presentation when narrowing supersedes an unloading wide entry', async () => {
@@ -594,7 +612,7 @@ it.each([
           return true;
         },
       });
-      const draftProject = () => (manager.getActiveTab()!.controllers.conversationController).project.projectId;
+      const draftProject = () => (manager.getActiveTab()!.controllers.conversationController).context.projectId;
       const source = (await manager.createTab(null))!;
       source.controllers.conversationController.seedDraftProject('project-1');
 
@@ -729,7 +747,7 @@ it('retains detached recovery through a superseded rebind without carrying unrel
   const { manager, plugin } = await createManager();
   await manager.viewerSlot.show('first');
   const target = plugin.pool.ensure({ conversationId: 'recover', providerId: 'claude', draftModel: null });
-  target.model.composer.restore('main', { content: 'unsent' });
+  target.drafts.restore('main', { content: 'unsent' });
   const hydration = holdHistory(plugin, 'recover');
   const opening = manager.viewerSlot.show('recover');
   await hydration.started;
@@ -739,7 +757,6 @@ it('retains detached recovery through a superseded rebind without carrying unrel
   expect(shownDraft(manager)).toBe('');
   await manager.viewerSlot.show('recover');
   expect(shownDraft(manager)).toBe('unsent');
-  expect(target.model.composer.hasRecovery).toBe(false);
 });
 
 it('keeps a resumed draft reachable when the user types before a newer selection wins', async () => {
@@ -786,7 +803,7 @@ describe('returning wide drafts to compact tabs', () => {
     expect(restored.session.runtime).toBe(source.session.runtime);
     expect(shownDraft(manager)).toBe('unfinished');
     expect(restored.controllers.drafts.capture('side').images).toEqual([image]);
-    expect(restored.controllers.conversationController.project.projectId).toBe('project-1');
+    expect(restored.controllers.conversationController.context.projectId).toBe('project-1');
     expect(restored.session.runtime.model.linkedContentController.getSnapshot().path).toBe('Topic.md');
     expect(plugin.createConversation).not.toHaveBeenCalled();
   });
@@ -858,7 +875,7 @@ describe('fresh plugin drafts', () => {
     await manager.switchToTab(saved!.id);
     expect(manager.getActiveTab()!.session.runtime).toBe(original.session.runtime);
     expect(shownDraft(manager)).toBe('prefill with edits');
-    expect(manager.getActiveTab()!.controllers.conversationController.project.projectId).toBe('project-1');
+    expect(manager.getActiveTab()!.controllers.conversationController.context.projectId).toBe('project-1');
   });
 
   it('does not cancel a pending session selection when a draft conflict is already known', async () => {
@@ -896,7 +913,7 @@ describe('fresh plugin drafts', () => {
         reference.resolve();
         await sending;
       }
-      expect(draft.session.runtime.model.composer.hasRecovery).toBe(state === 'recovered');
+      expect(draft.session.runtime.drafts.capture('main').content).toBe(state === 'recovered' ? original : '');
       await expect(manager.openDraft({ text: 'another' })).rejects.toMatchObject({ code: 'draft-conflict' });
     } finally {
       reference.resolve();
@@ -968,7 +985,7 @@ describe('fresh plugin drafts', () => {
     await manager.openDraft({ text: 'line one\nline two', projectId: 'project-1', linkedContentPath: 'Folder/Note.md' });
     expect(seen.at(-1)).toBe('line one\nline two');
     const fresh = manager.getActiveTab()!;
-    expect(fresh.controllers.conversationController.project.projectId).toBe('project-1');
+    expect(fresh.controllers.conversationController.context.projectId).toBe('project-1');
     expect(fresh.session.runtime.model.linkedContentController.getSnapshot().path).toBe('Folder/Note.md');
     await expect(manager.openDraft({ text: 'second' })).rejects.toMatchObject({ code: 'draft-conflict' });
     await manager.viewerSlot.show('existing');

@@ -11,6 +11,7 @@ import { registerChatTestProvider } from '@test/helpers/features/chat/ChatProvid
 import { createClaudianView } from '@test/helpers/features/chat/ClaudianViewHarness';
 import { conversationRecord } from '@test/helpers/features/chat/ConversationFixture';
 import { createSessionBrowserHost } from '@test/helpers/features/chat/SessionBrowserTestHarness';
+import { holdHistory } from '@test/helpers/features/chat/TabManagerIntegrationHarness';
 import { testDate } from '@test/helpers/testClock';
 import { fireEvent, waitFor, within } from '@testing-library/dom';
 import { Menu, Notice, Platform, Scope, TFile, Vault } from 'obsidian';
@@ -464,6 +465,28 @@ describe('ClaudianView provider and presentation wiring', () => {
     expect(shown.dom.contentEl.contains(shown.dom.messagesWrapperEl)).toBe(true);
   });
 
+  it.each([400, 640])('replaces the chat zen shows with a new one in place at width %i', async width => {
+    const { manager, view } = await openView({ width });
+    await view.openSession('one');
+    const tabs = manager.getTabCount();
+    const slots = {
+      historyEl: document.body.createDiv(), composerEl: document.body.createDiv(),
+      sideChatChipEl: document.body.createDiv(), sessionsEl: document.body.createDiv(),
+    };
+    const release = view.attachZenPresentation(slots);
+    try {
+      view.startZenConversation();
+      await waitFor(() => expect(manager.getActiveTab()!.conversationId).toBeNull());
+
+      await waitFor(() => expect(slots.composerEl.contains(document.activeElement)).toBe(true));
+      // Zen has no tab bar, so an extra tab would be out of reach. The wide preview it replaces closes last.
+      await waitFor(() => expect(manager.getTabCount()).toBe(tabs));
+      expect(manager.getActiveTab()!.lifecycleState).toBe(width === 640 ? 'provisional' : 'open');
+    } finally {
+      release();
+    }
+  });
+
   it('notifies other open views when the real session publishes work or attention changes', async () => {
     const { view, manager, plugin } = await openView();
     const other = await createClaudianView({ host: plugin });
@@ -512,6 +535,27 @@ describe('ClaudianView session status in the open history', () => {
     expect(row('one')).toBe(other);
     await release();
     pool.release(attachment);
+  });
+});
+
+describe('ClaudianView linked sessions in the background-task pill', () => {
+  it('follows a created session that has no tab as it is listed, works and ends', async () => {
+    const { view, manager, plugin, pool, contentEl } = await openView();
+    await manager.openConversation('one');
+    const pill = () => contentEl.querySelector('.claudian-background-tasks-pill')?.textContent;
+    expect(pill()).toBeUndefined();
+
+    const child = conversationRecord('child', { origin: { kind: 'session-tool', conversationId: 'one' } });
+    vi.spyOn(plugin, 'getConversationList').mockReturnValue(
+      [conversationRecord('one'), child].map(record => ({ ...record, messageCount: 0, preview: '' })),
+    );
+    view.notifyConversationListChanged();
+    expect(pill()).toBe('Agents (1)');
+
+    const release = holdResponse(pool.ensure({ conversationId: 'child', providerId: 'claude', draftModel: null }).turns);
+    expect(pill()).toBe('1 Running');
+    await release();
+    expect(pill()).toBe('Agents (1)');
   });
 });
 
@@ -796,6 +840,132 @@ describe('ClaudianView tab controls and layout', () => {
       expect.objectContaining({ conversationId: 'two', label: 'Spec' }),
       expect.objectContaining({ id: typed.id, conversationId: null }),
     ]);
+  });
+
+  it('creates, names, folds and closes a tab group from the bar, and Undo brings the group back', async () => {
+    const { view, manager, contentEl } = await openView();
+    await manager.openConversation('one');
+    await manager.openConversation('two', { preferNewTab: true });
+    await view.createNewTab();
+    const [first, second] = manager.getTabIdentities();
+    const bar = within(contentEl.querySelector<HTMLElement>('.claudian-tab-badges')!);
+    const choose = async (control: RegExp, title: string) => {
+      fireEvent.contextMenu(await bar.findByRole('button', { name: control }));
+      const { items } = (Menu as unknown as { instances: Array<{ items: Array<{ title: string; clickHandler: () => void }> }> }).instances.at(-1)!;
+      items.find(entry => entry.title === title)!.clickHandler();
+    };
+
+    // The new group opens for naming at once, without waiting for the next bar refresh.
+    await choose(/\(two\)|^two/, t('chat.tabNavigation.newGroup'));
+    const input = bar.getByRole<HTMLInputElement>('textbox', { name: t('chat.tabNavigation.groupName') });
+    expect(document.activeElement).toBe(input);
+    fireEvent.input(input, { target: { value: 'Research' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(manager.getTabGroup(second.id)).toMatchObject({ name: 'Research' });
+
+    await manager.switchToTab(second.id);
+    fireEvent.click(await bar.findByRole('button', { name: /^Research/ }));
+    await waitFor(() => expect(bar.getAllByRole('button')).toHaveLength(3));
+    expect(view.getState()).toMatchObject({ tabWorkspace: { tabGroups: [{ name: 'Research', collapsed: true }] } });
+    // Renaming the current tab unfolds the group that hides it.
+    expect(view.renameActiveTab()).toBe(true);
+    fireEvent.keyDown(bar.getByRole('textbox', { name: t('chat.tabNavigation.tabName') }), { key: 'Escape' });
+
+    const closed = vi.spyOn(manager, 'closeTab');
+    await choose(/^Research/, t('chat.tabNavigation.closeGroup'));
+    await waitFor(() => expect(closed).toHaveBeenCalledOnce());
+    await closed.mock.results[0].value;
+    await waitFor(() => expect(bar.queryByRole('button', { name: /^Research/ })).toBeNull());
+    const opened = vi.spyOn(manager, 'openConversation');
+    view.reopenClosedTab();
+    await settledCall(opened, 0);
+    expect(manager.getTabIdentities().map(tab => tab.conversationId)).toEqual(['one', 'two', null]);
+    expect(manager.getTabGroup(manager.getTabIdentities()[1].id)).toMatchObject({ name: 'Research' });
+    expect(manager.getTabGroup(first.id)).toBeNull();
+  });
+
+  it('closes every tab of a group, leaving the last blank draft open outside it', async () => {
+    const { view, manager, contentEl } = await openView();
+    await manager.openConversation('one');
+    await manager.openConversation('two', { preferNewTab: true });
+    await view.createNewTab();
+    const [first, second, blank] = manager.getTabIdentities();
+    manager.createTabGroup(first.id);
+    for (const { id } of [second, blank]) manager.moveTab(id, null, manager.getTabGroup(first.id));
+    const bar = within(contentEl.querySelector<HTMLElement>('.claudian-tab-badges')!);
+    const groupName = new RegExp(`^${t('chat.tabNavigation.defaultGroupName')}`);
+
+    fireEvent.contextMenu(await bar.findByRole('button', { name: groupName }));
+    const { items } = (Menu as unknown as { instances: Array<{ items: Array<{ title: string; clickHandler: () => void }> }> }).instances.at(-1)!;
+    items.find(entry => entry.title === t('chat.tabNavigation.closeGroup'))!.clickHandler();
+
+    await waitFor(() => expect(bar.queryByRole('button', { name: groupName })).toBeNull());
+    expect(bar.getAllByRole('button')).toHaveLength(1);
+    expect(manager.getTabIdentities().map(tab => tab.id)).toEqual([blank.id]);
+  });
+
+  it('shows a tab reopened into a folded group, whether or not the group outlived the close', async () => {
+    const { view, manager } = await openView();
+    await manager.openConversation('one');
+    await manager.openConversation('two', { preferNewTab: true });
+    const [first, second] = manager.getTabIdentities();
+    const groupId = manager.createTabGroup(second.id)!;
+    const closed = vi.spyOn(manager, 'closeTab');
+    const opened = vi.spyOn(manager, 'openConversation');
+    const reopenFromFold = async () => {
+      manager.updateTabGroup(groupId, { collapsed: true });
+      closed.mockClear();
+      opened.mockClear();
+      view.closeActiveTab();
+      await closed.mock.results[0].value;
+      await waitFor(() => expect(view.canReopenClosedTab()).toBe(true));
+      view.reopenClosedTab();
+      await settledCall(opened, 0);
+      return manager.getTabBarItems().find(item => item.isActive);
+    };
+
+    expect(await reopenFromFold()).toMatchObject({ title: 'two', group: { id: groupId, collapsed: false } });
+    // The group now keeps a member while its current tab closes, and is folded again before Undo.
+    manager.moveTab(first.id, null, manager.getTabGroup(manager.getActiveTabId()!));
+    closed.mockClear();
+    opened.mockClear();
+    view.closeActiveTab();
+    await closed.mock.results[0].value;
+    await waitFor(() => expect(view.canReopenClosedTab()).toBe(true));
+    manager.updateTabGroup(groupId, { collapsed: true });
+    view.reopenClosedTab();
+    await settledCall(opened, 0);
+    expect(manager.getTabBarItems().find(item => item.isActive)).toMatchObject({ title: 'two', group: { id: groupId, collapsed: false } });
+
+    // As the only tab, it refills the blank draft that replaced it and brings the group back with it.
+    await manager.closeTab(first.id);
+    expect(await reopenFromFold()).toMatchObject({ title: 'two', group: { id: groupId, collapsed: false } });
+    expect(manager.getTabCount()).toBe(1);
+  });
+
+  it('puts a reopened tab back before its history loads, so a move made meanwhile stands', async () => {
+    const { view, manager, plugin } = await openView();
+    await manager.openConversation('one');
+    await manager.openConversation('two', { preferNewTab: true });
+    const [first, second] = manager.getTabIdentities();
+    const research = manager.createTabGroup(first.id)!;
+    const code = manager.createTabGroup(second.id)!;
+    manager.moveTabGroup(code, first.id);
+    const closed = vi.spyOn(manager, 'closeTab');
+    const opened = vi.spyOn(manager, 'openConversation');
+    const layout = () => manager.getTabBarItems().map(item => [item.title, item.group?.id]);
+
+    view.closeActiveTab();
+    await closed.mock.results[0].value;
+    await waitFor(() => expect(view.canReopenClosedTab()).toBe(true));
+    const history = holdHistory(plugin, 'two');
+    view.reopenClosedTab();
+    await history.started;
+    expect(layout()).toEqual([['two', code], ['one', research]]);
+    manager.moveTab(manager.getActiveTabId()!, null, manager.getTabGroup(first.id));
+    history.release();
+    await settledCall(opened, 0);
+    expect(layout()).toEqual([['one', research], ['two', research]]);
   });
 
   it('reopens recent closes newest first from the command, sharing the history with the pill', async () => {
@@ -1149,6 +1319,28 @@ describe('ClaudianView composer and scoped keys', () => {
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
+  it('closes an expanded widget before Escape can cancel a turn', async () => {
+    const { view, manager } = await openView();
+    const tab = manager.getActiveTab()!;
+    const release = holdResponse(tab.session.runtime.turns);
+    // jsdom has no native popover API. Only model the browser boundary for the view keymap.
+    const widget = tab.dom.messagesEl.createDiv({ cls: 'claudian-widget', attr: { popover: 'auto' } });
+    const hide = vi.fn(() => widget.removeAttribute('popover'));
+    widget.hidePopover = hide;
+    const button = widget.createEl('button', { attr: { type: 'button' } });
+    view.app.keymap.pushScope(view.scope!);
+    try {
+      fireEvent.keyDown(button, { key: 'Escape' });
+      expect(hide).toHaveBeenCalledOnce();
+      expect(tab.session.runtime.turns.cancelRequested).toBe(false);
+      fireEvent.keyDown(button, { key: 'Escape' });
+      expect(tab.session.runtime.turns.cancelRequested).toBe(true);
+    } finally {
+      view.app.keymap.popScope(view.scope!);
+      await release();
+    }
+  });
+
   it('gives Escape to an open agent view as Back, through the host keymap, before it can cancel the turn', async () => {
     const { view, manager } = await openView();
     const tab = manager.getActiveTab()!;
@@ -1170,6 +1362,28 @@ describe('ClaudianView composer and scoped keys', () => {
       fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
       expect(document.querySelector('.claudian-background-tasks-panel:not([hidden])')).toBeNull();
       expect(tab.session.runtime.turns.cancelRequested).toBe(false);
+    } finally {
+      view.app.keymap.popScope(view.scope!);
+    }
+    await release();
+  });
+
+  it('closes an image preview on Escape, through the host keymap, before it can cancel the turn', async () => {
+    const { view, manager } = await openView();
+    const tab = manager.getActiveTab()!;
+    const release = holdResponse(tab.session.runtime.turns);
+    tab.ui.imageContextManager.setImages([{ id: 'a', name: 'a.png', mediaType: 'image/png', data: 'aGVsbG8=', size: 5, source: 'paste' }]);
+    const thumbnail = within(tab.dom.contextRowEl).getByRole('button', { name: 'Image attachment: a.png · 5 B' });
+    tab.dom.inputEl.focus();
+    thumbnail.focus();
+    expect(within(document.body).getByRole('tooltip')).toBeDefined();
+    view.app.keymap.pushScope(view.scope!);
+    try {
+      fireEvent.keyDown(thumbnail, { key: 'Escape' });
+      expect(within(document.body).queryByRole('tooltip')).toBeNull();
+      expect(tab.session.runtime.turns.cancelRequested).toBe(false);
+      fireEvent.keyDown(thumbnail, { key: 'Escape' });
+      expect(tab.session.runtime.turns.cancelRequested).toBe(true);
     } finally {
       view.app.keymap.popScope(view.scope!);
     }

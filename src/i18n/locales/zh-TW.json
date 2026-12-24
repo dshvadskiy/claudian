@@ -133,12 +133,21 @@
       "generating": "正在產生視覺化內容…",
       "frameTitle": "互動式元件",
       "showSource": "顯示元件原始碼",
+      "reset": "重設元件",
+      "expand": "展開元件",
+      "collapse": "收合元件",
+      "noVisibleData": "圖表中沒有可見資料",
       "scriptError": "元件指令碼錯誤：{message}"
     },
     "backgroundTasks": {
       "title": "背景任務",
       "running": "{count} 個執行中",
       "agents": "代理 ({count})",
+      "waiting": "需要輸入 ({count})",
+      "needsInput": "需要輸入",
+      "unread": "未讀",
+      "idle": "閒置",
+      "parent": "父工作階段",
       "clearFinished": "清除已完成",
       "collapse": "收合",
       "open": "開啟 {description}",
@@ -177,6 +186,7 @@
       "regionLabel": "Claudian 聊天",
       "showHistory": "顯示對話",
       "move": "移動聊天面板",
+      "resizeHeight": "調整聊天面板高度",
       "working": "處理中…",
       "thinking": "思考中…",
       "interrupted": "已中斷",
@@ -281,10 +291,11 @@
       "updatePinnedFailed": "無法更新已釘選的關聯內容"
     },
     "selectedContext": {
-      "line": "已選取 {count} 行",
-      "lines": "已選取 {count} 行",
-      "node": "已選取 {count} 個節點",
-      "nodes": "已選取 {count} 個節點"
+      "line": "{count} 行",
+      "lines": "{count} 行",
+      "node": "{count} 個節點",
+      "nodes": "{count} 個節點",
+      "open": "點擊開啟"
     },
     "questions": {
       "expiresIn": "{seconds} 秒後到期",
@@ -345,6 +356,8 @@
       "enteringPlan": "正在進入規劃模式",
       "planComplete": "規劃完成",
       "messageAgent": "向 Agent 傳送訊息",
+      "listProfiles": "列出設定檔",
+      "createSession": "建立工作階段",
       "listDestinations": "列出目標",
       "messageSession": "向工作階段傳送訊息",
       "stopSession": "停止工作階段",
@@ -634,7 +647,6 @@
       "unsupportedType": "不支援的圖片格式。",
       "attachFailed": "新增圖片附件失敗。",
       "label": "圖片",
-      "numbered": "圖片 {number}",
       "attachment": "圖片附件：{name} · {size}",
       "fileNotFound": "{message}（檔案不存在）",
       "permissionDenied": "{message}（無存取權限）",
@@ -661,6 +673,7 @@
     },
     "sessionMessage": {
       "undelivered": "無法傳遞來自 {senders} 的訊息。",
+      "undeliveredPlugin": "無法傳遞來自其他外掛的訊息。",
       "fromLabel": "來自工作階段："
     },
     "lifecycleFeedback": {
@@ -678,6 +691,9 @@
     },
     "sessionTools": {
       "noSessions": "沒有工作階段",
+      "profile": "設定檔",
+      "noProfiles": "沒有設定檔",
+      "archived": "已封存",
       "thisSession": "此工作階段",
       "truncated": "還有更多工作階段未顯示",
       "recipient": "接收者",
@@ -687,6 +703,8 @@
       "openSession": "開啟工作階段 {sessionId}",
       "openProviderSession": "開啟 {provider} 工作階段 {sessionId}",
       "sessionMissing": "該工作階段已不存在。",
+      "profileMention": "設定檔：{name}",
+      "profileMissing": "設定檔「{name}」已不存在。",
       "mentionFailed": "無法提及工作階段「{title}」：{reason}",
       "openFailed": "無法開啟工作階段：{message}",
       "openUnavailable": "無法從這裡開啟工作階段。",
@@ -739,12 +757,20 @@
       "showNumber": "顯示編號",
       "showName": "顯示名稱",
       "showTitle": "顯示標題",
-      "moveLeft": "向左移動",
-      "moveRight": "向右移動",
       "closeTab": "關閉分頁",
+      "newGroup": "新增群組",
+      "defaultGroupName": "群組",
+      "moveToGroup": "移動到「{name}」",
+      "moveToAnyGroup": "移動到",
+      "leaveGroup": "從群組中移除",
+      "renameGroup": "重新命名群組…",
+      "groupName": "群組名稱",
+      "groupTabs": "{name}，{count} 個分頁",
+      "groupTabsPlural": "{name}，{count} 個分頁",
+      "ungroup": "取消群組",
+      "closeGroup": "關閉群組中的分頁",
       "undoClose": "復原",
       "undoCloseName": "復原關閉 {title}",
-      "active": "目前",
       "needsInput": "需要你輸入",
       "working": "處理中",
       "errorReview": "因錯誤而停止，可供檢閱",
@@ -889,9 +915,34 @@
     "followUpPlaceholder": "提出修改要求，或按 Enter 接受"
   },
   "settings": {
+    "profiles": {
+      "label": "設定檔",
+      "help": "可重複使用的聊天設定。在新聊天的模型選擇器中選取設定檔。",
+      "add": "新增設定檔",
+      "edit": "編輯{name}",
+      "duplicate": "複製{name}",
+      "reorder": "調整 {name} 的順序；拖曳或使用方向鍵",
+      "delete": "刪除{name}",
+      "confirm": "刪除「{name}」？相關聊天將不再使用此設定檔的提示詞。",
+      "title": "編輯設定檔",
+      "name": "名稱",
+      "description": "說明",
+      "effort": "思考強度",
+      "prompt": "提示詞",
+      "hint": "加在自訂指示之後。留空則只切換上方設定。",
+      "required": "請輸入設定檔名稱。",
+      "duplicateName": "已有同名設定檔。",
+      "failure": "無法更新設定檔。",
+      "disabled": "提供者已停用",
+      "back": "返回",
+      "saveCurrent": "將目前設定儲存為設定檔",
+      "manage": "管理設定檔",
+      "none": "只停用設定檔提示詞"
+    },
     "tabs": {
       "general": "一般",
       "providers": "提供者",
+      "profiles": "設定檔",
       "skills": "技能"
     },
     "saveFailed": "無法儲存設定。",
@@ -932,6 +983,10 @@
     "chatFontScale": {
       "name": "聊天字型大小",
       "desc": "依筆記字型大小的比例縮放聊天文字。100% 與筆記相同。"
+    },
+    "colorBlindFriendlyColors": {
+      "name": "色盲友善配色",
+      "desc": "以青色表示已完成的分頁和待辦事項，藍色表示其他成功狀態和新增內容，黃色表示警告和等待輸入。錯誤和刪除的內容仍以紅色表示。"
     },
     "autoTitle": {
       "name": "自動產生對話標題",
@@ -1025,8 +1080,8 @@
       "desc": "啟動 Obsidian 或重新開啟 Claudian 時，單欄模式下還原所有分頁，雙欄模式下僅還原上次使用的分頁。"
     },
     "allowPluginAPIActions": {
-      "name": "允許其他外掛透過外掛 API 執行操作",
-      "desc": "允許其他已啟用的外掛透過 Claudian 的外掛 API 傳送提示詞（會被視為你本人的輸入）、停止正在執行的回合、回答核准請求和問題、預填草稿，以及建立或開啟工作階段。關閉時仍可讀取工作階段和回覆。"
+      "name": "允許其他外掛使用外掛 API",
+      "desc": "允許其他已啟用的外掛透過 Claudian 的外掛 API 讀取你的工作階段和設定檔、即時追蹤回覆、傳送提示詞（會被視為你本人的輸入）、停止正在執行的回合、回答核准請求和問題、預填草稿，以及建立或開啟工作階段。關閉時，其他外掛無法使用該 API。"
     },
     "sessionAutoArchiveAfter": {
       "name": "自動封存閒置的工作階段",

@@ -1,4 +1,5 @@
 import type { ProviderSessionToolPort } from '@/core/execution';
+import type { ProviderId } from '@/core/providers/types';
 import type {
   Conversation,
   ConversationCreateInput,
@@ -8,6 +9,7 @@ import type {
   ConversationSummary,
   ProjectReader,
 } from '@/core/types';
+import type { Profiles } from '@/core/types/Profile';
 import type { FeatureHost } from '@/features/FeatureHost';
 
 /** Session tools bound to one conversation; disposing releases the binding. */
@@ -18,8 +20,11 @@ export interface SessionToolBinding {
 
 /** A session can run detached. Attachment, workspace navigation and pool lifetime belong to its host. */
 export interface ChatSessionHost extends Pick<FeatureHost, 'app' | 'providerHost' | 'settings' | 'mutateSettings'> {
+  readonly profiles: Pick<Profiles, 'get'>;
   readonly projects: Pick<ProjectReader, 'get'>;
   bindSessionTools(conversationId: string): SessionToolBinding;
+  /** Re-renders open model controls after a provider's saved defaults change. */
+  refreshModelControls(providerId: ProviderId): void;
 
   createConversation(options?: ConversationCreateInput): Promise<Conversation>;
   renameConversation(id: string, title: string): Promise<void>;

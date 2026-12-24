@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { parseCompactCommand } from '@/core/commands/compactCommand';
 import {
   type ChatRewindMode,
+  NO_NATIVE_HISTORY_EVIDENCE,
   type ProviderBackgroundTask,
   type ProviderBackgroundTurnCompletedEvent,
   type ProviderBackgroundTurnStartedEvent,
@@ -227,6 +228,10 @@ export class OpencodeExecutionSession implements ProviderExecutionSession, Steer
     return kernel.stopBackgroundTask(taskId);
   }
 
+  beginNativeHistoryCheck() {
+    return this.#currentKernel()?.beginNativeHistoryCheck?.() ?? NO_NATIVE_HISTORY_EVIDENCE;
+  }
+
   /** Releasing disposes the kernel, which interrupts its child sessions and forgets the jobs. */
   blocksIdleRelease(): boolean {
     return this.getBackgroundTasks().length > 0;
@@ -448,7 +453,10 @@ export class OpencodeExecutionSession implements ProviderExecutionSession, Steer
     this.backgroundScopes.set(key, turn);
     this.state.setStatus('executing');
     this.#emitSessionSnapshot();
-    this.#emitBackground({ type: 'background_turn_started', providerSessionId: this.nativeSessionId ?? undefined }, turn);
+    this.#emitBackground({
+      type: 'background_turn_started', providerSessionId: this.nativeSessionId ?? undefined,
+      ...(originatingTurnId !== undefined && { subagentId: key }),
+    }, turn);
     return turn;
   }
 

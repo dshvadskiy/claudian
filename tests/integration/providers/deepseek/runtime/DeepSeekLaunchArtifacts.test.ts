@@ -16,7 +16,7 @@ import { LoopbackSessionToolServer } from '@/core/session-tools/LoopbackSessionT
 import { SESSION_TOOL_SPECS } from '@/core/session-tools/sessionToolSpecs';
 import { prepareDeepSeekLaunchArtifacts } from '@/providers/deepseek/runtime/DeepSeekLaunchArtifacts';
 
-const REGISTRY_VERSIONS = ['0.2.3-alpha.3', '0.3.0-rc.1', '0.3.0-rc.2'];
+const REGISTRY_VERSIONS = ['0.2.3-alpha.3', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.5'];
 const NATIVE_VERSIONS = ['0.2.1', '0.2.2', ...REGISTRY_VERSIONS];
 const NATIVE_PLUGIN_HOST = pathToFileURL(join(__dirname, '../../../../helpers/deepseek/NativePluginHost.mjs')).href;
 
@@ -225,20 +225,34 @@ it.each(REGISTRY_VERSIONS)('keeps profile-enabled Computer Use tools and guidanc
   try {
     const patch: LaunchPatchEntry[] = JSON.parse(await readFile(artifacts.patchPath, 'utf8'));
     const presets = patch.flatMap(entry => entry.insert ?? []).filter(row => row.config?.plugins)
-      .map(({ config }) => [config.id, config.plugins.find(plugin => plugin.id === 'claudian-compatibility')]);
+      .map(({ config }) => [config.id, config.plugins.filter(plugin => ['claudian-compatibility', 'tool-skill'].includes(plugin.id))]);
     const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
       const { createNativePluginHost } = await import(process.argv[1]);
       const results = {};
-      for (const [id, row] of JSON.parse(process.argv[2])) {
+      for (const [id, rows] of JSON.parse(process.argv[2])) {
         const native = createNativePluginHost(process.argv[3]);
-        await native.apply(await import(row.name), row.config);
+        for (const row of rows) {
+          if (row.id === 'tool-skill') native.ctx.plugin(await native.ctx.loader.import(row.name));
+          else await native.apply(await import(row.name), row.config);
+        }
         const local = [];
         const agent = native.agent(id, { local });
         native.emit('agent/created', { agent });
         local.push({ name: 'cua_run_code' });
         const { tools } = agent.ctx;
         const assembly = await agent.assemble([{ name: 'deployment:persona-prefix' }, { name: 'computer-use:dsh-cua' }]);
+        const skills = {};
+        if (process.argv[3] === '0.3.0-rc.5') {
+          const other = { name: 'other', provider: 'filesystem' };
+          agent.skills = [{ name: 'computer-use', provider: 'dsh-cua' }, other];
+          skills.builtIn = await native.skillCatalog(agent);
+          skills.invokedBuiltIn = (await native.loadSkill(agent, 'computer-use'))?.provider;
+          agent.skills = [{ name: 'computer-use', provider: 'filesystem' }, other];
+          skills.project = await native.skillCatalog(agent);
+          skills.invokedProject = (await native.loadSkill(agent, 'computer-use'))?.provider;
+        }
         results[id] = {
+          ...skills,
           declared: tools.getAll(agent).map(tool => tool.name),
           callable: ['read', 'read_image', 'glob', 'grep', 'write', 'cua_run_code'].filter(name => tools.get(name, agent)),
           sections: assembly.sections.map(section => section.name),
@@ -248,14 +262,22 @@ it.each(REGISTRY_VERSIONS)('keeps profile-enabled Computer Use tools and guidanc
     `, NATIVE_PLUGIN_HOST, JSON.stringify(presets), version]);
     const readTools = ['read', 'read_image', 'glob', 'grep'];
     const chatTools = [...readTools, 'write', 'cua_run_code'];
+    const skills = (builtIn: string[]) => version === '0.3.0-rc.5'
+      ? { builtIn, invokedBuiltIn: 'dsh-cua', project: ['computer-use', 'other'], invokedProject: 'filesystem' } : {};
     const chat = {
+      ...skills(['computer-use', 'other']),
       declared: chatTools, callable: chatTools,
       sections: ['deployment:persona-prefix', 'computer-use:dsh-cua', 'tool:read', 'tool:write'],
     };
     expect(JSON.parse(stdout)).toEqual({
       claudian: chat, 'claudian-code': chat,
-      'claudian-read-only': { declared: readTools, callable: readTools, sections: ['deployment:persona-prefix', 'tool:read'] },
-      'claudian-passive': { declared: [], callable: [], sections: ['deployment:persona-prefix'] },
+      'claudian-read-only': {
+        ...skills(['other']), declared: readTools, callable: readTools, sections: ['deployment:persona-prefix', 'tool:read'],
+      },
+      'claudian-passive': {
+        ...(version === '0.3.0-rc.5' ? { builtIn: [], project: [] } : {}),
+        declared: [], callable: [], sections: ['deployment:persona-prefix'],
+      },
     });
   } finally {
     await artifacts.dispose();
@@ -699,7 +721,7 @@ it.each(['http', 'relay'])('runs the sessions plugin over %s, forwarding caller 
       const after = await tools[1].execute({ sessionId: 'target', text: 'hello' }, exec);
       const stop = new AbortController();
       process.stdin.once('data', () => stop.abort());
-      const pending = tools[1].execute({ text: 'hold' }, { ...exec, signal: stop.signal });
+      const pending = tools[4].execute({ text: 'hold', profile: 'Reviewer' }, { ...exec, signal: stop.signal });
       let aborted = false;
       try { await pending; } catch { aborted = true; }
       process.stdout.write(JSON.stringify({ before, after, aborted, tools: tools.map(tool => ({ name: tool.name, timeoutMs: tool.timeoutMs, parameters: tool.parameters })) }));
@@ -713,13 +735,16 @@ it.each(['http', 'relay'])('runs the sessions plugin over %s, forwarding caller 
     expect(output.tools.every((tool: { name: string; timeoutMs: number }) => tool.timeoutMs > 0 && tool.timeoutMs <= 60_000)).toBe(true);
     // Required fields carry the native flag; optional ones omit it.
     expect(output.tools[2].parameters.sessionId).toMatchObject({ type: 'string', required: true });
-    expect(output.tools[1].parameters.sessionId.required).not.toBe(true);
+    expect(output.tools[1].parameters.sessionId.required).toBe(true);
+    expect(output.tools[3].parameters).toEqual({});
+    expect(output.tools[4].parameters.text.required).toBe(true);
+    expect(output.tools[4].parameters.profile).toEqual(expect.objectContaining({ type: 'string' }));
     expect(output.tools[1].parameters.text.required).not.toBe(true);
     await aborted;
     expect(calls).toEqual([
       { name: 'claudian_list_destinations', args: {}, callerNativeId: 'child-native' },
       { name: 'claudian_send_message', args: { sessionId: 'target', text: 'hello' }, callerNativeId: 'child-native' },
-      { name: 'claudian_send_message', args: { text: 'hold' }, callerNativeId: 'child-native' },
+      { name: 'claudian_create_session', args: { text: 'hold', profile: 'Reviewer' }, callerNativeId: 'child-native' },
     ]);
   } finally { await endpoint.close(); await replacement.close(); await artifacts.dispose(); }
 });

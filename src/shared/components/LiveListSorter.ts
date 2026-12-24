@@ -1,3 +1,5 @@
+import { isRTL } from '@/utils/textDirection';
+
 /** Pointer travel before a press on a row becomes a drag, so clicks still reach the row. */
 const DRAG_THRESHOLD_PX = 4;
 const SORTING_CLASS = 'claudian-live-sorting';
@@ -10,6 +12,12 @@ const DISPLACE_FRACTION = 0.3;
 
 /** The direction a list lays out and sorts along. */
 export type SortAxis = 'x' | 'y';
+
+/** A viewport position or a distance in both directions. */
+interface Point {
+  readonly x: number;
+  readonly y: number;
+}
 
 /** Where a dropped item lands relative to the item it is dropped on. */
 export type SortPlacement = 'before' | 'after';
@@ -30,8 +38,16 @@ export interface LiveListSorterDeps {
   onDragStart?(): void;
   /** Row controls that keep their own pointer behavior. */
   ignoreSelector?: string;
-  /** Layout direction of the list; vertical by default. */
-  axis?: SortAxis;
+  /**
+   * Layout direction of the list; vertical by default. A `grid` wraps equally sized items, without folded elements,
+   * in a list that does not scroll itself.
+   */
+  axis?: SortAxis | 'grid';
+  /**
+   * Which items the dragged one sorts among, when that depends on what is dragged: the whole `block`, only the
+   * item's `row`, or null to leave it out. By default, items of the same group take part as blocks.
+   */
+  peerExtent?(dragged: LiveSortRow, peer: LiveSortRow): 'block' | 'row' | null;
   /** False while presses on rows should not start a drag. */
   canStart?(): boolean;
 }
@@ -43,40 +59,58 @@ interface SortEntry {
 }
 
 /** An item's extent along the sort axis. */
-interface SortItem {
-  readonly entry: SortEntry;
+interface SortSpan {
   readonly start: number;
   readonly size: number;
 }
 
-interface SortLift {
-  readonly list: HTMLElement;
+/** Where the items were at lift. */
+type SortLayout = LineLayout | GridLayout;
+
+interface LineLayout {
+  readonly kind: 'line';
   /**
    * The list's viewport start and scroll position at lift, so scrolling it or any ancestor keeps the row under the
    * pointer.
    */
   readonly listStart: number;
   readonly startScroll: number;
-  /** Holds the folded members' height at the end of the list's content while they are folded. */
-  readonly spacer: HTMLElement | null;
-  readonly dragged: SortItem;
-  /** The other items of the dragged one's group, in list order. */
-  readonly others: readonly SortItem[];
-  readonly draggedIndex: number;
+  readonly dragged: SortSpan;
+  /** Matches the lift's `others`. */
+  readonly others: readonly SortSpan[];
   /** Space between consecutive items, which a displaced item moves across along with the dragged height. */
   readonly gap: number;
   readonly minOffset: number;
   readonly maxOffset: number;
+}
+
+interface GridLayout {
+  readonly kind: 'grid';
+  /** Item positions by index in the group, the dragged item included. */
+  readonly slots: readonly Point[];
+  /** The list's viewport position, so scrolling an ancestor keeps the item under the pointer. */
+  readonly listAt: Point;
+}
+
+interface SortLift {
+  readonly list: HTMLElement;
+  /** Holds the folded members' height at the end of the list's content while they are folded. */
+  readonly spacer: HTMLElement | null;
+  /** The other items of the dragged one's group, in list order. */
+  readonly others: readonly SortEntry[];
+  readonly draggedIndex: number;
+  readonly layout: SortLayout;
   targetIndex: number;
 }
 
 interface SortGesture {
   readonly entry: SortEntry;
   readonly doc: Document;
-  /** Pointer position along the sort axis at the press. */
-  readonly startPos: number;
+  readonly axis: AxisGeometry;
+  /** Pointer position at the press. */
+  readonly start: Point;
   /** The latest pointer position, which a scroll re-applies with the pointer held still. */
-  lastPos: number;
+  last: Point;
   readonly cleanup: () => void;
 }
 
@@ -97,11 +131,8 @@ export class LiveListSorter {
   /** Rows already listening for presses; a row attached again only replaces its entry. */
   readonly #listening = new WeakSet<HTMLElement>();
   #state: SortState = { phase: 'idle' };
-  readonly #axis: AxisGeometry;
 
-  constructor(private readonly deps: LiveListSorterDeps) {
-    this.#axis = AXES[deps.axis ?? 'y'];
-  }
+  constructor(private readonly deps: LiveListSorterDeps) {}
 
   /** An item is lifted, or its drop is still saving. */
   get isDragging(): boolean {
@@ -197,11 +228,13 @@ export class LiveListSorter {
     doc.addEventListener('keydown', onKey, true);
     doc.addEventListener('scroll', onScroll, true);
     win?.addEventListener('blur', onCancel);
+    const axis = this.#axisOf(entry.block[0]);
     const gesture: SortGesture = {
       entry,
       doc,
-      startPos: this.#axis.pointer(event),
-      lastPos: this.#axis.pointer(event),
+      axis,
+      start: pointOf(event),
+      last: pointOf(event),
       cleanup: () => {
         doc.removeEventListener('pointermove', onMove, true);
         doc.removeEventListener('pointerup', onUp, true);
@@ -218,9 +251,13 @@ export class LiveListSorter {
     const state = this.#state;
     if (state.phase !== 'pressed' && state.phase !== 'dragging') return;
     const { gesture } = state;
-    gesture.lastPos = this.#axis.pointer(event);
+    gesture.last = pointOf(event);
     if (state.phase === 'pressed') {
-      if (Math.abs(gesture.lastPos - gesture.startPos) < DRAG_THRESHOLD_PX) return;
+      const { axis, start, last } = gesture;
+      const travel = this.deps.axis === 'grid'
+        ? Math.hypot(last.x - start.x, last.y - start.y)
+        : Math.abs(axis.pointer(last) - axis.pointer(start));
+      if (travel < DRAG_THRESHOLD_PX) return;
       const lift = this.#lift(gesture);
       if (!lift) {
         this.#endGesture();
@@ -235,26 +272,53 @@ export class LiveListSorter {
 
   /** Moves the lifted row under the pointer and slides the others to open the slot it would take. */
   #follow(gesture: SortGesture, lift: SortLift): void {
-    const axis = this.#axis;
-    const scrolled = lift.listStart - axis.start(lift.list.getBoundingClientRect())
-      + axis.scroll(lift.list) - lift.startScroll;
-    const offset = Math.min(lift.maxOffset, Math.max(lift.minOffset, gesture.lastPos - gesture.startPos + scrolled));
-    this.#setOffset(gesture.entry.block, offset);
+    if (lift.layout.kind === 'grid') this.#followGrid(gesture, lift, lift.layout);
+    else this.#followLine(gesture, lift, lift.layout);
+  }
+
+  #followLine(gesture: SortGesture, lift: SortLift, layout: LineLayout): void {
+    const { axis } = gesture;
+    const scrolled = layout.listStart - axis.start(lift.list.getBoundingClientRect())
+      + axis.scroll(lift.list) - layout.startScroll;
+    const travel = axis.pointer(gesture.last) - axis.pointer(gesture.start);
+    const offset = clamp(travel + scrolled, layout.minOffset, layout.maxOffset);
+    setOffset(gesture.entry.block, offset, axis);
     // A neighbour moves away once the card's leading edge covers part of it, so the card never rests on it.
-    const start = lift.dragged.start + offset;
-    const end = start + lift.dragged.size;
-    const displacedBefore = lift.others.slice(0, lift.draggedIndex)
+    const start = layout.dragged.start + offset;
+    const end = start + layout.dragged.size;
+    const displacedBefore = layout.others.slice(0, lift.draggedIndex)
       .filter(item => start < item.start + item.size * (1 - DISPLACE_FRACTION)).length;
-    const displacedAfter = lift.others.slice(lift.draggedIndex)
+    const displacedAfter = layout.others.slice(lift.draggedIndex)
       .filter(item => end > item.start + item.size * DISPLACE_FRACTION).length;
     const targetIndex = lift.draggedIndex - displacedBefore + displacedAfter;
     const previousTarget = lift.targetIndex;
     lift.targetIndex = targetIndex;
     // Only the items between the previous and new target change their shift; the rest keep their transforms.
-    const { draggedIndex, dragged, others } = lift;
+    const { draggedIndex, others } = lift;
     for (let index = Math.min(previousTarget, targetIndex); index < Math.max(previousTarget, targetIndex); index++) {
-      this.#setOffset(others[index].entry.block, shiftOf(index, draggedIndex, targetIndex, dragged.size + lift.gap));
+      setOffset(others[index].block, shiftOf(index, draggedIndex, targetIndex, layout.dragged.size + layout.gap), axis);
     }
+  }
+
+  /** Moves the lifted item under the pointer and the others into the slots around the nearest one. */
+  #followGrid(gesture: SortGesture, lift: SortLift, { slots, listAt }: GridLayout): void {
+    const { draggedIndex, others } = lift;
+    const origin = slots[draggedIndex];
+    const listNow = lift.list.getBoundingClientRect();
+    const xs = slots.map(slot => slot.x);
+    const ys = slots.map(slot => slot.y);
+    const x = clamp(origin.x + gesture.last.x - gesture.start.x + listAt.x - listNow.left, Math.min(...xs), Math.max(...xs));
+    const y = clamp(origin.y + gesture.last.y - gesture.start.y + listAt.y - listNow.top, Math.min(...ys), Math.max(...ys));
+    moveBetween(gesture.entry.block, origin, { x, y });
+    const distances = slots.map(slot => Math.hypot(slot.x - x, slot.y - y));
+    const targetIndex = distances.indexOf(Math.min(...distances));
+    if (targetIndex === lift.targetIndex) return;
+    lift.targetIndex = targetIndex;
+    others.forEach((item, index) => {
+      const from = index < draggedIndex ? index : index + 1;
+      const to = index < targetIndex ? index : index + 1;
+      moveBetween(item.block, slots[from], slots[to]);
+    });
   }
 
   /** Lifts the pressed item; null when it has nothing to sort among. */
@@ -262,10 +326,13 @@ export class LiveListSorter {
     const [rowEl, ...folded] = gesture.entry.block;
     const list = rowEl.parentElement;
     if (!list) return null;
-    const axis = this.#axis;
-    const group = this.#entries.filter(entry => (
-      entry.row.group === gesture.entry.row.group && entry.block[0].parentElement === list
-    ));
+    const { axis } = gesture;
+    const group = this.#entries.flatMap((entry): SortEntry[] => {
+      if (entry.block[0].parentElement !== list) return [];
+      const extent = entry.block[0] === rowEl ? 'block' : this.#peerExtent(gesture.entry.row, entry.row);
+      if (extent === null) return [];
+      return [extent === 'block' ? entry : { row: entry.row, block: [entry.block[0]] }];
+    });
     // Rows kept across renders register in attach order, which a reorder leaves behind their layout order.
     group.sort((a, b) => (
       a.block[0].compareDocumentPosition(b.block[0]) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1
@@ -275,7 +342,10 @@ export class LiveListSorter {
     if (group.length < 2 || draggedIndex < 0) return null;
     // Folding keeps the list's scroll height, so a list scrolled near its end is not pulled back under the pointer.
     // The space is held inside the scrolled content: padding on the list would let it grow past its section.
-    const foldedSize = folded.reduce((sum, el) => sum + axis.size(el.getBoundingClientRect()), 0);
+    const lastFolded = folded.at(-1);
+    const foldedSize = lastFolded
+      ? axis.end(lastFolded.getBoundingClientRect()) - axis.end(rowEl.getBoundingClientRect())
+      : 0;
     let spacer: HTMLElement | null = null;
     if (foldedSize > 0) {
       spacer = list.createDiv({ cls: SPACER_CLASS, attr: { 'aria-hidden': 'true' } });
@@ -284,25 +354,27 @@ export class LiveListSorter {
     for (const el of folded) el.classList.add(FOLDED_CLASS);
     list.classList.add(SORTING_CLASS);
     rowEl.classList.add(LIFTED_CLASS);
-    const items = group.map(entry => measure(entry, axis));
-    const dragged = items[draggedIndex];
-    const first = items[0];
-    const last = items[items.length - 1];
     // A press on row text may have started a selection before the row lifted.
     rowEl.ownerDocument.getSelection()?.removeAllRanges();
     return {
       list,
-      listStart: axis.start(list.getBoundingClientRect()),
-      startScroll: axis.scroll(list),
       spacer,
-      dragged,
-      others: items.filter(item => item !== dragged),
+      others: group.filter((_, index) => index !== draggedIndex),
       draggedIndex,
-      gap: Math.max(0, items[1].start - (items[0].start + items[0].size)),
-      minOffset: first.start - dragged.start,
-      maxOffset: (last.start + last.size) - (dragged.start + dragged.size),
+      layout: this.deps.axis === 'grid' ? measureGrid(list, group) : measureLine(list, group, draggedIndex, axis),
       targetIndex: draggedIndex,
     };
+  }
+
+  /** Positions grow in reading order, so a right-to-left row measures from its right. */
+  #axisOf(rowEl: HTMLElement): AxisGeometry {
+    if (this.deps.axis !== 'x') return AXES.y;
+    return rowEl.parentElement && isRTL(rowEl.parentElement) ? AXES.xReversed : AXES.x;
+  }
+
+  #peerExtent(dragged: LiveSortRow, peer: LiveSortRow): 'block' | 'row' | null {
+    if (this.deps.peerExtent) return this.deps.peerExtent(dragged, peer);
+    return dragged.group === peer.group ? 'block' : null;
   }
 
   #drop(): void {
@@ -314,28 +386,32 @@ export class LiveListSorter {
     // The release ends a drag, not a click on the row.
     swallowNextClick(gesture.doc);
 
-    const { others, draggedIndex, targetIndex } = lift;
+    const { others, draggedIndex, layout, targetIndex } = lift;
     if (targetIndex === draggedIndex) {
       this.#cancel();
       return;
     }
     // The dragged row settles into its slot while the order saves.
-    const between = targetIndex > draggedIndex
-      ? others.slice(draggedIndex, targetIndex)
-      : others.slice(targetIndex, draggedIndex);
-    const distance = between.reduce((sum, item) => sum + item.size + lift.gap, 0);
-    this.#setOffset(gesture.entry.block, targetIndex > draggedIndex ? distance : -distance);
+    if (layout.kind === 'grid') {
+      moveBetween(gesture.entry.block, layout.slots[draggedIndex], layout.slots[targetIndex]);
+    } else {
+      const between = targetIndex > draggedIndex
+        ? layout.others.slice(draggedIndex, targetIndex)
+        : layout.others.slice(targetIndex, draggedIndex);
+      const distance = between.reduce((sum, item) => sum + item.size + layout.gap, 0);
+      setOffset(gesture.entry.block, targetIndex > draggedIndex ? distance : -distance, gesture.axis);
+    }
     gesture.entry.block[0].classList.remove(LIFTED_CLASS);
     gesture.cleanup();
     const settling: SortState = { phase: 'settling', render };
     this.#state = settling;
     const target = others[Math.min(targetIndex, others.length - 1)];
     const placement: SortPlacement = targetIndex < others.length ? 'before' : 'after';
-    void this.deps.onDrop(gesture.entry.row.id, target.entry.row.id, placement)
+    void this.deps.onDrop(gesture.entry.row.id, target.row.id, placement)
       .finally(() => {
         this.#state = { phase: 'idle' };
         // A failed save may publish no render, so the rows are put back before any held render replaces them.
-        this.#resetLayout(gesture.entry, lift);
+        this.#resetLayout(gesture, lift);
         settling.render?.();
       });
   }
@@ -345,19 +421,15 @@ export class LiveListSorter {
     if (state.phase !== 'pressed' && state.phase !== 'dragging') return;
     this.#state = { phase: 'idle' };
     state.gesture.cleanup();
-    if (state.phase === 'dragging') this.#resetLayout(state.gesture.entry, state.lift);
+    if (state.phase === 'dragging') this.#resetLayout(state.gesture, state.lift);
   }
 
-  #resetLayout(entry: SortEntry, lift: SortLift): void {
+  #resetLayout({ entry, axis }: SortGesture, lift: SortLift): void {
     lift.list.classList.remove(SORTING_CLASS);
     entry.block[0].classList.remove(LIFTED_CLASS);
     for (const el of entry.block) el.classList.remove(FOLDED_CLASS);
     lift.spacer?.remove();
-    for (const item of [lift.dragged, ...lift.others]) this.#setOffset(item.entry.block, 0);
-  }
-
-  #setOffset(block: readonly HTMLElement[], offset: number): void {
-    for (const el of block) el.style.transform = offset === 0 ? '' : `${this.#axis.translate}(${offset}px)`;
+    for (const item of [entry, ...lift.others]) setOffset(item.block, 0, axis);
   }
 }
 
@@ -387,41 +459,94 @@ function swallowClickAfterRelease(doc: Document): void {
 
 /** Reads positions, sizes, scroll and transforms along one sort axis. */
 interface AxisGeometry {
-  pointer(event: PointerEvent): number;
+  pointer(point: Point): number;
   start(rect: DOMRect): number;
   end(rect: DOMRect): number;
-  size(rect: DOMRect): number;
   scroll(el: HTMLElement): number;
   readonly sizeStyle: 'height' | 'width';
-  readonly translate: 'translateX' | 'translateY';
+  translate(offset: number): string;
 }
 
-const AXES: Record<SortAxis, AxisGeometry> = {
+const AXES: Record<SortAxis | 'xReversed', AxisGeometry> = {
   x: {
-    pointer: event => event.clientX,
+    pointer: point => point.x,
     start: rect => rect.left,
     end: rect => rect.right,
-    size: rect => rect.width,
     scroll: el => el.scrollLeft,
     sizeStyle: 'width',
-    translate: 'translateX',
+    translate: offset => `translateX(${offset}px)`,
+  },
+  xReversed: {
+    pointer: point => -point.x,
+    start: rect => -rect.right,
+    end: rect => -rect.left,
+    scroll: el => -el.scrollLeft,
+    sizeStyle: 'width',
+    translate: offset => `translateX(${-offset}px)`,
   },
   y: {
-    pointer: event => event.clientY,
+    pointer: point => point.y,
     start: rect => rect.top,
     end: rect => rect.bottom,
-    size: rect => rect.height,
     scroll: el => el.scrollTop,
     sizeStyle: 'height',
-    translate: 'translateY',
+    translate: offset => `translateY(${offset}px)`,
   },
 };
 
-function measure(entry: SortEntry, axis: AxisGeometry): SortItem {
+function setOffset(block: readonly HTMLElement[], offset: number, axis: AxisGeometry): void {
+  for (const el of block) el.style.transform = offset === 0 ? '' : axis.translate(offset);
+}
+
+function pointOf(event: PointerEvent): Point {
+  return { x: event.clientX, y: event.clientY };
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+/** Shows a grid item laid out at `from` as if it were at `to`. */
+function moveBetween(block: readonly HTMLElement[], from: Point, to: Point): void {
+  const moved = from.x !== to.x || from.y !== to.y;
+  for (const el of block) el.style.transform = moved ? `translate(${to.x - from.x}px, ${to.y - from.y}px)` : '';
+}
+
+function measure(entry: SortEntry, axis: AxisGeometry): SortSpan {
   const visible = entry.block.filter(el => !el.classList.contains(FOLDED_CLASS));
   const start = axis.start(visible[0].getBoundingClientRect());
   const end = axis.end(visible[visible.length - 1].getBoundingClientRect());
-  return { entry, start, size: end - start };
+  return { start, size: end - start };
+}
+
+function measureLine(
+  list: HTMLElement,
+  group: readonly SortEntry[],
+  draggedIndex: number,
+  axis: AxisGeometry,
+): LineLayout {
+  const spans = group.map(entry => measure(entry, axis));
+  const dragged = spans[draggedIndex];
+  const first = spans[0];
+  const last = spans[spans.length - 1];
+  return {
+    kind: 'line',
+    listStart: axis.start(list.getBoundingClientRect()),
+    startScroll: axis.scroll(list),
+    dragged,
+    others: spans.filter(span => span !== dragged),
+    gap: Math.max(0, spans[1].start - (first.start + first.size)),
+    minOffset: first.start - dragged.start,
+    maxOffset: (last.start + last.size) - (dragged.start + dragged.size),
+  };
+}
+
+function measureGrid(list: HTMLElement, group: readonly SortEntry[]): GridLayout {
+  const at = (el: HTMLElement): Point => {
+    const { left, top } = el.getBoundingClientRect();
+    return { x: left, y: top };
+  };
+  return { kind: 'grid', slots: group.map(({ block }) => at(block[0])), listAt: at(list) };
 }
 
 /** How far another item moves to open the dragged one's slot: by the dragged pitch, toward its origin. */

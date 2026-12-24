@@ -1,15 +1,15 @@
 import { loadWidgetLibrary, widgetLibraryNames } from 'claudian:widget-libraries';
 import type { Component } from 'obsidian';
-import { setIcon } from 'obsidian';
 
 import {
   type DisplayOnlyCodeFence,
   highlightCode,
   type RestoredCodeFence,
 } from '@/features/chat/rendering/markdown/DisplayOnlyCodeFences';
+import { WidgetActions } from '@/features/chat/rendering/widgets/WidgetActions';
 import { buildWidgetShell, WIDGET_FRAME_SANDBOX } from '@/features/chat/rendering/widgets/widgetDocument';
 import type { HostedWidget, WidgetFrameHost } from '@/features/chat/rendering/widgets/WidgetFrameHost';
-import { decodeWidgetFrameMessage, widgetContentMessage } from '@/features/chat/rendering/widgets/widgetProtocol';
+import { decodeWidgetFrameMessage, widgetContentMessage, widgetExpandedMessage } from '@/features/chat/rendering/widgets/widgetProtocol';
 import type { WidgetTheme } from '@/features/chat/rendering/widgets/WidgetTheme';
 import { t } from '@/i18n/i18n';
 
@@ -98,13 +98,13 @@ export function renderWidgets(
     const wrapper = code.closest<HTMLElement>('.claudian-code-wrapper');
     if (!wrapper) continue;
     // A live fence's own reading decides its body and whether it closed; the host's may already see a closer.
-    const widget = new WidgetFrame(wrapper, code, {
+    const owner = host();
+    const widget = new WidgetFrame(wrapper, code, owner, {
       body: live?.body ?? code.textContent ?? '',
       closed: live?.closed ?? fence.closed,
       title: widgetAttribute(fence.attributes, 'title') ?? t('chat.widget.frameTitle'),
       libraries: widgetLibraries(fence.attributes),
     });
-    const owner = host();
     owner.add(widget);
     scope.register(() => owner.remove(widget));
     if (live) return widget;
@@ -112,52 +112,65 @@ export function renderWidgets(
 }
 
 // Runtime readiness is independent of whether the Markdown fence has closed.
-type WidgetPhase = 'dormant' | 'booting' | 'ready';
+type WidgetRuntime =
+  | { phase: 'dormant'; element: HTMLDivElement }
+  | { phase: 'booting' | 'ready'; element: HTMLIFrameElement };
 
 class WidgetFrame implements LiveWidget, HostedWidget {
   readonly container: HTMLElement;
-  #frame: HTMLIFrameElement;
+  #runtime: WidgetRuntime;
   readonly #source: HTMLElement;
   readonly #notice: HTMLElement;
-  readonly #toggle: HTMLButtonElement;
+  readonly #actions: WidgetActions;
+  // Values belong to this fence, independently of a frame's visibility or theme.
+  #values?: number[];
   readonly #code: HTMLElement;
+  readonly #host: WidgetFrameHost;
   readonly #title: string;
   readonly #libraries: readonly string[];
-  /** The fence's text so far, an input owned by the Markdown renderer; varies independently of `#phase`. */
+  /** The fence's text so far, an input owned by the Markdown renderer; varies independently of `#runtime`. */
   #body: string;
   #closed: boolean;
-  #phase: WidgetPhase = 'dormant';
 
   constructor(
     wrapper: HTMLElement,
     code: HTMLElement,
+    host: WidgetFrameHost,
     options: { body: string; closed: boolean; title: string; libraries: string[] },
   ) {
     this.#code = code;
+    this.#host = host;
     if (code.textContent !== options.body) code.setText(options.body);
     this.#body = options.body;
     this.#closed = options.closed;
     this.#title = options.title;
     this.#libraries = options.libraries;
-    this.container = (wrapper.ownerDocument.win as Window & { createDiv: typeof createDiv }).createDiv();
+    this.container = (wrapper.ownerDocument.win as typeof window).createDiv();
 
-    const toggle = this.#toggle = this.container.createEl('button', {
-      cls: 'claudian-widget-toggle',
-      attr: { type: 'button', 'aria-label': t('chat.widget.showSource'), 'aria-pressed': 'false' },
+    const reset = () => {
+      this.#values = undefined;
+      this.suspend();
+      host.restart(this);
+    };
+    this.#actions = new WidgetActions(this.container, {
+      reset,
+      expanded: open => this.#announceExpanded(open),
+      source: () => {
+        const showSource = this.#source.hidden;
+        this.#source.hidden = !showSource;
+        this.#runtime.element.hidden = showSource;
+        this.#actions.source.setAttribute('aria-pressed', String(showSource));
+      },
     });
-    setIcon(toggle, 'code-2');
-    this.#frame = this.#createFrame();
-    this.#notice = this.container.createDiv({ cls: 'claudian-widget-error' });
-    const source = this.#source = this.container.createDiv({ cls: 'claudian-widget-source' });
+    this.#actions.setReady(false);
+    this.#runtime = { phase: 'dormant', element: this.container.createDiv({ cls: 'claudian-widget-frame' }) };
+    this.#notice = this.container.createDiv({ cls: 'claudian-widget-error', attr: { role: 'alert' } });
+    this.#notice.createSpan();
+    const retry = this.#notice.createEl('button', { text: t('common.retry'), attr: { type: 'button' } });
+    retry.addEventListener('click', reset);
+    this.#source = this.container.createDiv({ cls: 'claudian-widget-source' });
     wrapper.before(this.container);
-    source.appendChild(wrapper);
-
-    toggle.addEventListener('click', () => {
-      const showSource = source.hidden;
-      source.hidden = !showSource;
-      this.#frame.hidden = showSource;
-      toggle.setAttribute('aria-pressed', String(showSource));
-    });
+    this.#source.appendChild(wrapper);
   }
 
   /** Keep the code block and its copy control in place even when widgets are disabled. */
@@ -166,23 +179,31 @@ class WidgetFrame implements LiveWidget, HostedWidget {
     this.#source.hidden = enabled;
     if (!enabled) {
       this.suspend();
+      if (this.container.hasAttribute('popover')) this.container.hidePopover();
       this.container.removeAttribute('aria-busy');
-      this.container.replaceChildren(this.#source);
+      this.#actions.toolbar.hidden = true;
+      this.#notice.hidden = true;
+      this.#runtime.element.hidden = true;
+      this.container.querySelector('.claudian-widget-generating')?.remove();
       return;
     }
-    this.#frame.hidden = false;
+    this.#runtime.element.hidden = false;
     this.#notice.hidden = true;
-    this.#toggle.setAttribute('aria-pressed', 'false');
-    if (!this.#frame.parentElement) this.container.prepend(this.#toggle, this.#frame, this.#notice);
+    this.#actions.toolbar.hidden = false;
+    this.#actions.source.setAttribute('aria-pressed', 'false');
     if (!this.#closed) {
       this.container.setAttribute('aria-busy', 'true');
       this.container.createSpan({ cls: 'claudian-widget-generating', text: t('chat.widget.generating') });
-      this.#frame.setCssProps({ '--claudian-widget-height': '0px' });
+      this.#runtime.element.setCssProps({ '--claudian-widget-height': '0px' });
     }
   }
 
+  setHovered(hovered: boolean): void {
+    this.container.toggleClass('claudian-widget--hovered', hovered);
+  }
+
   get running(): boolean {
-    return this.#phase !== 'dormant';
+    return this.#runtime.phase !== 'dormant';
   }
 
   update(body: string, closed: boolean): boolean {
@@ -199,85 +220,104 @@ class WidgetFrame implements LiveWidget, HostedWidget {
       void highlightCode(this.#code);
     }
     // A booting runtime gets the body when it reports ready, and a dormant frame when it boots.
-    if (this.#phase === 'ready') this.#deliver();
+    this.#deliver();
     return true;
   }
 
   boot(theme: WidgetTheme): void {
-    if (this.#phase === 'dormant') this.#load(theme);
+    if (this.#runtime.phase === 'dormant') this.#load(theme);
   }
 
   retheme(theme: WidgetTheme): void {
-    if (this.#phase === 'dormant') return;
-    this.suspend();
+    if (this.#runtime.phase === 'dormant') return;
     this.#load(theme);
   }
 
-  /**
-   * Unloads the frame's documents by replacing its element with an empty one of the same height and visibility, so
-   * the transcript does not move. Every load then starts on a fresh element: in Chromium, a loaded frame whose
-   * element later changes scheme keeps an opaque backdrop.
-   */
+  /** Keep the transcript height without keeping even an about:blank browsing context. */
   suspend(): void {
-    if (this.#phase === 'dormant') return;
-    const previous = this.#frame;
-    // A reader working in the widget keeps their place at its toggle rather than losing focus to the page.
-    const focused = previous.ownerDocument.activeElement === previous;
-    this.#frame = this.#createFrame();
-    this.#frame.hidden = previous.hidden;
-    const height = previous.style.getPropertyValue('--claudian-widget-height');
-    if (height) this.#frame.setCssProps({ '--claudian-widget-height': height });
-    previous.replaceWith(this.#frame);
-    if (focused) this.#toggle.focus({ preventScroll: true });
-    this.#phase = 'dormant';
+    if (this.#runtime.phase === 'dormant') return;
+    const win = this.container.ownerDocument.win as typeof window;
+    this.#replace({ phase: 'dormant', element: win.createDiv() });
   }
 
   receives(source: MessageEventSource | null): boolean {
     // Only the outer frame speaks for the widget; its origin is opaque, so identity is the window itself.
-    return source !== null && source === this.#frame.contentWindow;
+    return this.#runtime.phase !== 'dormant' && source !== null && source === this.#runtime.element.contentWindow;
   }
 
   receive(data: unknown): void {
     // An unloaded document's messages may still be queued.
-    if (this.#phase === 'dormant') return;
+    if (this.#runtime.phase === 'dormant') return;
     const message = decodeWidgetFrameMessage(data);
     switch (message?.type) {
       case 'ready':
         // A frame reloads when the transcript moves it; each fresh runtime gets the body again.
-        this.#phase = 'ready';
+        this.#runtime.phase = 'ready';
         this.#notice.hidden = true;
+        if (this.container.hasAttribute('popover')) this.#announceExpanded(true);
         this.#deliver();
         break;
+      case 'state':
+        if (this.#runtime.phase === 'ready') this.#values = message.values;
+        break;
+      case 'collapse':
+        if (this.container.hasAttribute('popover')) this.container.hidePopover();
+        break;
+      case 'rendered':
+        if (this.#closed && this.#runtime.phase === 'ready') this.#actions.setReady(true);
+        // The final body arrived in a new document, which has not heard this yet.
+        if (this.container.hasAttribute('popover')) this.#announceExpanded(true);
+        break;
+      case 'hover':
+        this.#host.point(this, message.value);
+        break;
       case 'height':
-        this.#frame.setCssProps({ '--claudian-widget-height': `${message.value}px` });
+        this.#runtime.element.setCssProps({ '--claudian-widget-height': `${message.value}px` });
         break;
       case 'error':
-        this.#notice.setText(t('chat.widget.scriptError', { message: message.message }));
+        this.#notice.querySelector('span')!.setText(t('chat.widget.scriptError', { message: message.message }));
         this.#notice.hidden = false;
         break;
     }
   }
 
-  #createFrame(): HTMLIFrameElement {
-    return this.container.createEl('iframe', {
-      cls: 'claudian-widget-frame',
-      attr: { sandbox: WIDGET_FRAME_SANDBOX, title: this.#title },
-    });
+  #announceExpanded(open: boolean): void {
+    if (this.#runtime.phase === 'ready') this.#runtime.element.contentWindow?.postMessage(widgetExpandedMessage(open), '*');
+  }
+
+  #replace(next: WidgetRuntime): void {
+    const previous = this.#runtime.element;
+    const focused = previous.ownerDocument.activeElement === previous;
+    next.element.addClass('claudian-widget-frame');
+    next.element.hidden = previous.hidden;
+    const height = previous.style.getPropertyValue('--claudian-widget-height');
+    if (height) next.element.setCssProps({ '--claudian-widget-height': height });
+    this.#actions.setReady(false);
+    this.#host.point(this, false);
+    this.#runtime = next;
+    previous.replaceWith(next.element);
+    if (focused) this.#actions.source.focus({ preventScroll: true });
   }
 
   #load(theme: WidgetTheme): void {
-    // The element's scheme must match its documents', or the frame paints an opaque backdrop.
-    this.#frame.addClass(`claudian-widget-frame--${theme.colorScheme}`);
-    this.#frame.srcdoc = buildWidgetShell({ title: this.#title, theme });
-    this.#phase = 'booting';
+    // Set the scheme before insertion. Chromium can keep an opaque backdrop if it changes after load.
+    const win = this.container.ownerDocument.win as typeof window;
+    const frame = win.createEl('iframe');
+    frame.setAttribute('sandbox', WIDGET_FRAME_SANDBOX);
+    frame.title = this.#title;
+    frame.addClass(`claudian-widget-frame--${theme.colorScheme}`);
+    frame.srcdoc = buildWidgetShell({ title: this.#title, theme, noVisibleData: t('chat.widget.noVisibleData') });
+    this.#replace({ phase: 'booting', element: frame });
   }
 
   /** Sends the runtime the current body: a preview while the fence streams, then the final body once. */
   #deliver(): void {
-    const frameWindow = this.#frame.contentWindow;
+    if (this.#runtime.phase !== 'ready') return;
+    const frameWindow = this.#runtime.element.contentWindow;
     if (!frameWindow) return;
     // Library sources decompress on first use and are cached for every later widget.
     const libraries = this.#closed ? this.#libraries.map(loadWidgetLibrary) : [];
-    frameWindow.postMessage(widgetContentMessage(this.#body, libraries, this.#closed), '*');
+    this.#actions.setReady(false);
+    frameWindow.postMessage(widgetContentMessage(this.#body, libraries, this.#closed, this.#values), '*');
   }
 }
